@@ -1408,6 +1408,8 @@ def video_tooling_ready() -> bool:
     try:
         from stego import _require
 
+import utils.transport
+import utils.session
         _require("ffmpeg")
         _require("ffprobe")
     except RuntimeError:
