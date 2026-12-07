@@ -4,7 +4,7 @@ python-dotenv==1.2.4
 psycopg[binary]==3.3.9
 numpy==2.5.5
 gunicorn==26.2.0
-cryptography==50.0.2
+cryptography==51.0.1
 flask-limiter==4.1.1
 opentelemetry-api==1.45.2
 opentelemetry-sdk==1.45.2
