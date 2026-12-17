@@ -621,6 +621,24 @@ pub enum ProposalAction {
     UpgradeWasm = 6,
 }
 
+impl ProposalAction {
+    /// Convert a raw u32 into a valid `ProposalAction`.
+    ///
+    /// Returns `None` if the value is not a defined variant, ensuring callers
+    /// cannot propose arbitrary action codes.
+    pub fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            1 => Some(ProposalAction::SetVerifier),
+            2 => Some(ProposalAction::RevokeIssuer),
+            3 => Some(ProposalAction::SetProofTtl),
+            4 => Some(ProposalAction::RevokeCredentialRoot),
+            5 => Some(ProposalAction::ExpireCredentialRoot),
+            6 => Some(ProposalAction::UpgradeWasm),
+            _ => None,
+        }
+    }
+}
+
 pub const DEFAULT_SCOPE_EPOCH: u64 = 0;
 pub const MIN_AGGREGATION_SIZE: u32 = 1;
 pub const MAX_AGGREGATION_SIZE: u32 = 8;
@@ -3479,9 +3497,9 @@ impl HarpocratesRegistry {
         payload: BytesN<32>,
     ) -> u32 {
         require_admin(&env, &admin);
-        if action == 0 || action > 6 || action == 5 {
+        let _ = ProposalAction::from_u32(action).ok_or_else(|| {
             panic_with_error!(&env, RegistryError::InvalidProposalAction);
-        }
+        });
         let pending_count: u32 = count_pending_proposals(&env);
         if pending_count >= MAX_PENDING_TIMELOCK_PROPOSALS {
             panic_with_error!(&env, RegistryError::ProposalsSaturated);

@@ -483,22 +483,20 @@ fn test_reject_unknown_proposal_action() {
 }
 
 #[test]
-fn test_reject_action_5_and_accept_action_6() {
+fn test_accept_action_5_and_action_6() {
     let (env, admin) = setup_env();
     let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
     client.init(&admin);
 
     let target = Address::generate(&env);
-    // Action 5 is unassigned
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.propose_timelocked_action(
-            &admin,
-            &5u32,
-            &target,
-            &zero_payload(&env),
-        );
-    }));
-    assert!(result.is_err(), "unassigned action 5 should be rejected");
+    // Action 5 is ExpireCredentialRoot and must succeed
+    let proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::ExpireCredentialRoot as u32),
+        &target,
+        &zero_payload(&env),
+    );
+    assert_eq!(proposal_id, 1);
 
     // Action 6 is UpgradeWasm and must succeed
     let proposal_id = client.propose_timelocked_action(
@@ -507,7 +505,7 @@ fn test_reject_action_5_and_accept_action_6() {
         &target,
         &zero_payload(&env),
     );
-    assert_eq!(proposal_id, 1);
+    assert_eq!(proposal_id, 2);
 }
 
 
