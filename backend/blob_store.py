@@ -20,11 +20,17 @@ EVIDENCE_STORAGE_KEY_FILE
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from evidence_storage import assert_safe_destination
+
+
+class BlobIntegrityError(Exception):
+    """Raised when an existing blob name is presented with different bytes."""
 
 
 @dataclass(frozen=True)
@@ -110,13 +116,26 @@ class BlobStore:
         ValueError
             When *relative_name* would escape the storage root or alias a
             protected path.
-        RuntimeError
+        BlobIntegrityError
+            When the blob already exists with different content.
+        OSError
             When an I/O error prevents the write.
         """
         destination = self._resolve_destination(relative_name)
         assert_safe_destination(destination, self._config.protected_paths)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
+        try:
+            blob_file = destination.open("xb")
+        except FileExistsError:
+            existing_digest = _sha256_file(destination)
+            incoming_digest = hashlib.sha256(data).digest()
+            if not hmac.compare_digest(existing_digest, incoming_digest):
+                raise BlobIntegrityError(
+                    "evidence blob already exists with different content"
+                ) from None
+        else:
+            with blob_file:
+                blob_file.write(data)
         return destination
 
     def read(self, relative_name: str) -> bytes:
@@ -195,6 +214,14 @@ class BlobStore:
             )
 
         return destination
+
+
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as blob_file:
+        while chunk := blob_file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.digest()
 
 
 # ---------------------------------------------------------------------------
