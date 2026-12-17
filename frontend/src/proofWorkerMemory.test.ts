@@ -10,7 +10,6 @@ import {
   assertProofWorkerMemoryBudget,
   browserArtifactByteLimit,
   byteLengthOfProofWorkerValue,
-  evaluateProofWorkerResourceAdmission,
   readBoundedCircuitArtifact,
 } from './proofWorkerMemory'
 

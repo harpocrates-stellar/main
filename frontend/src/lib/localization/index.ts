@@ -177,7 +177,7 @@ export function isLocalizationOversized(
 export function isLocalizationVersionSupported(
   version: string
 ): boolean {
-  return SUPPORTED_LOCALE_VERSIONS.includes(version as any);
+  return (SUPPORTED_LOCALE_VERSIONS as readonly string[]).includes(version);
 }
 
 /**

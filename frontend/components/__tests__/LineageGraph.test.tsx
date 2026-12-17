@@ -5,14 +5,14 @@ import LineageGraph from "../LineageGraph";
 class FakeWorker {
   public postMessage = vi.fn();
   public terminate = vi.fn();
-  private listeners = new Map<string, Set<(event: any) => void>>();
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
 
-  addEventListener = vi.fn((type: string, fn: (event: any) => void) => {
+  addEventListener = vi.fn((type: string, fn: (event: unknown) => void) => {
     if (!this.listeners.has(type)) this.listeners.set(type, new Set());
     this.listeners.get(type)!.add(fn);
   });
 
-  removeEventListener = vi.fn((type: string, fn: (event: any) => void) => {
+  removeEventListener = vi.fn((type: string, fn: (event: unknown) => void) => {
     this.listeners.get(type)?.delete(fn);
   });
 

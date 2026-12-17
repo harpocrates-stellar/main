@@ -1,5 +1,3 @@
-import { z } from 'zod';
-
 // Constants for boundary enforcement
 const MAX_ARTIFACT_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_METADATA_LENGTH = 4096;
@@ -8,7 +6,7 @@ const MAX_WITNESS_DATA_LENGTH = 512 * 1024; // 512KB
 const MAX_INPUT_LENGTH = 100 * 1024; // 100KB
 
 // Safe character set for localization keys and labels
-const SAFE_KEY_REGEX = /^[a-zA-Z0-9_\-\.]+$/;
+const SAFE_KEY_REGEX = /^[a-zA-Z0-9_.-]+$/;
 
 /**
  * Sanitizes a string to ensure it contains only safe, printable characters
@@ -27,6 +25,7 @@ export function sanitizeString(
   }
 
   // Remove null bytes and control characters except newline/tab
+  // eslint-disable-next-line no-control-regex -- intentionally matches control characters to strip them
   const sanitized = input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 
   return sanitized;
@@ -136,6 +135,7 @@ export function sanitizeWitnessData(data: unknown): string | null {
   }
 
   // Remove null bytes and control characters
+  // eslint-disable-next-line no-control-regex -- intentionally matches control characters to strip them
   const sanitized = data.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 
   return sanitized;
@@ -155,6 +155,7 @@ export function sanitizeInput(input: unknown, maxLength: number = MAX_INPUT_LENG
   }
 
   // Strip null bytes and control characters
+  // eslint-disable-next-line no-control-regex -- intentionally matches control characters to strip them
   const sanitized = input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 
   return sanitized;

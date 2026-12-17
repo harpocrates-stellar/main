@@ -966,12 +966,6 @@ export function orderBatchResults(results: readonly BatchItemResult[]): BatchIte
     .map(({ item }) => item)
 }
 
-type HashClaim = {
-  owner: BatchItemResult
-  duplicates: BatchItemResult[]
-  verificationPromise: Promise<void>
-}
-
 /**
  * Worker pool class for managing batch verification with bounded concurrency,
  * resource safety, and stable input-order result association regardless of

@@ -43,5 +43,5 @@ export async function initializeSelectiveDisclosureClient(
   loader?: CircuitLoader,
 ): Promise<Noirclient> {
   const artifacts = await getCircuitArtifacts(url, loader);
-  return await Noirclient.new(artifacts.bytecode, artifacts.abi as any);
+  return await Noirclient.new(artifacts.bytecode, artifacts.abi as Parameters<typeof Noirclient.new>[1]);
 }

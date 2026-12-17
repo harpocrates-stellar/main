@@ -283,7 +283,7 @@ export function checkCancellation(signal: AbortSignal): void {
  * Throws HarpocratesError if the input contains dangerous characters.
  */
 export function validateKeyboardInput(input: string): void {
-  const dangerousPatterns = /[<>"'&;(){}\[\]]/;
+  const dangerousPatterns = /[<>"'&;(){}[\]]/;
   if (dangerousPatterns.test(input)) {
     logger.warn('Dangerous characters detected in keyboard input');
     throw new HarpocratesError(
@@ -328,7 +328,7 @@ export function validateNotEmpty<T>(input: T, context: string): void {
 export function validateUrl(input: string): void {
   try {
     new URL(input);
-  } catch (error) {
+  } catch {
     logger.warn(`Invalid URL: ${input}`);
     throw new HarpocratesError(
       'Invalid URL',
@@ -457,7 +457,7 @@ export function validateObject(input: Record<string, unknown>): void {
  * Validates that the input is a valid function.
  * Throws HarpocratesError if the input is not a valid function.
  */
-export function validateFunction(input: Function): void {
+export function validateFunction(input: (...args: unknown[]) => unknown): void {
   if (typeof input !== 'function') {
     logger.warn(`Invalid function: ${input}`);
     throw new HarpocratesError(
@@ -597,7 +597,7 @@ export function validateArrayType(input: unknown[]): void {
  * Validates that the input is a valid function.
  * Throws HarpocratesError if the input is not a valid function.
  */
-export function validateFunctionType(input: Function): void {
+export function validateFunctionType(input: (...args: unknown[]) => unknown): void {
   if (typeof input !== 'function') {
     logger.warn(`Invalid function: ${input}`);
     throw new HarpocratesError(

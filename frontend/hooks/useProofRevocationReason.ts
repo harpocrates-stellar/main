@@ -63,6 +63,7 @@ export function useProofRevocationReason(proofId: string | null | undefined, rea
 
   useEffect(() => {
     if (!proofId) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- clear derived revocation state when no proof is selected
       setReason(NOT_REVOKED);
       setLoading(false);
       setError(null);

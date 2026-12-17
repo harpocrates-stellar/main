@@ -1,4 +1,4 @@
-import type { LineageNode, LinageEdge, LayoutNode, LayoutEdge, LayoutResult } from "../components/LineageGraph";
+import type { LineageNode, LayoutNode, LayoutEdge, LayoutResult } from "../components/LineageGraph";
 
 export interface LayoutInput {
   nodes: LineageNode[];

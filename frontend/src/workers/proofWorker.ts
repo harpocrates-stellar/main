@@ -15,10 +15,6 @@ function bufToStr(buf: ArrayBuffer): string {
   return new TextDecoder().decode(buf)
 }
 
-function zero(buf: ArrayBuffer) {
-  new Uint8Array(buf).fill(0)
-}
-
 async function handleGenerate(requestId: string, input: TransferableProofInput) {
   if (activeRequestId !== null) {
     post({ type: 'ERROR', requestId, code: 'BUSY', message: 'A proof is already being generated.' })

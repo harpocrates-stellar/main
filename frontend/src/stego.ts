@@ -1,5 +1,3 @@
-import * as pako from 'pako'
-
 const MAGIC = new TextEncoder().encode('HRPSTG1')
 const MAX_PAYLOAD_BYTES = 64 * 1024
 const BORDER_BLOCK = 6

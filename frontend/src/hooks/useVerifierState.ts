@@ -13,6 +13,7 @@ export function useVerifierState() {
 
   useEffect(() => {
     if (!CONTRACT_ID) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- no contract is configured, so loading is done immediately
       setLoading(false)
       return
     }

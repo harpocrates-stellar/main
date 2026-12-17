@@ -1,7 +1,7 @@
 import { UltraHonkBackend } from '@aztec/bb.js'
 import { Noir } from '@noir-lang/noir_js'
 import type { CompiledCircuit } from '@noir-lang/types'
-import { encodeFieldToBytes32Hex, encodePublicInputs, EXPECTED_CIRCUIT_VERSION } from './verifierInputs'
+import { encodeFieldToBytes32Hex, encodePublicInputs } from './verifierInputs'
 import { assertArtifactPair, assertProofOutput, CircuitInputError, prepareSilentWitnessInputs, PUBLIC_FRAMES } from './circuitInputSchema'
 import type { SilentWitnessInput } from './circuitInputSchema'
 import {
@@ -13,13 +13,13 @@ import {
 const MAX_AGGREGATION_SIZE = 8
 const AGGREGATED_PUBLIC_INPUT_BYTES = 32 + (MAX_AGGREGATION_SIZE * 128)
 
-import {
-  checkAggregationBatchSize,
-  encodeFieldToBytes32Hex,
-  encodePublicInputs,
-  MAX_AGGREGATION_SIZE,
-  MIN_AGGREGATION_SIZE,
-} from './verifierInputs'
+type BrowserArtifactManifest = {
+  artifacts?: Array<{
+    path: string
+    normalized_sha256?: string
+    raw_sha256?: string
+  }>
+}
 
 export type SilentWitnessProof = {
   credentialRoot: string
@@ -308,11 +308,11 @@ async function loadCircuit(path: string) {
   const manifest = await (async () => {
     const resp = await fetch('/zk/browser.artifacts.manifest.json', { cache: 'no-store' })
     if (!resp.ok) throw new CircuitInputError('manifest_load_failed')
-    return resp.json() as Promise<any>
+    return resp.json() as Promise<BrowserArtifactManifest>
   })()
 
   // Find the manifest entry for this artifact path
-  const entry = manifest.artifacts?.find((a: any) => a.path.replace('frontend/', '/') === path)
+  const entry = manifest.artifacts?.find((a) => a.path.replace('frontend/', '/') === path)
   const expectedSha = entry?.normalized_sha256 ?? entry?.raw_sha256
 
   // Helper to compute SHA-256 of a Uint8Array

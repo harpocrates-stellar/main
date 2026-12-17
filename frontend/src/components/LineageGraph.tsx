@@ -24,16 +24,16 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
 }) => {
   const config = { ...DEFAULT_CONFIG, ...userConfig };
   const containerRef = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const [, setScrollTop] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [nodes, setNodes] = useState<LineageNode[]>([]);
-  const [layout, setLayout] = useState<Record<string, { x: number; y: number; width: number; height: number }>>({});
 
   // Initialize nodes from graph
   useEffect(() => {
     try {
       // Validate graph integrity
       if (!graph.rootId || !graph.nodes) {
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- report invalid graph synchronously from the derived input
         setError('Invalid lineage graph structure');
         return;
       }
@@ -48,7 +48,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
 
       setNodes(validNodes);
       setError(null);
-    } catch (err) {
+    } catch {
       setError('Failed to load lineage graph');
     }
   }, [graph]);

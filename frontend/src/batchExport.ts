@@ -95,11 +95,6 @@ export const MIN_ARCHIVE_FILENAME_LENGTH = 16
 export const MAX_ARCHIVE_FILENAME_LENGTH = 255
 export const MAX_ARCHIVE_EXTENSION_LENGTH = 16
 
-const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g
-const UNSAFE_FILENAME_CHARS_RE = /[^A-Za-z0-9._-]+/g
-
 export type ArchiveFilenameOptions = {
   /** Maximum length of the generated filename (excluding optional directory prefix). Defaults to 96. */
   maxLength?: number
@@ -807,7 +802,7 @@ export function exportBatchCSV(
  * identifiers are detected.
  */
 export function exportReceiptCollection(results: BatchItemResult[]): string {
-  const validated = validateBatchExportResults(results)
+  validateBatchExportResults(results)
   const manifests: ProofManifest[] = []
 
   for (const item of results) {
