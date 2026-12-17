@@ -355,6 +355,22 @@ or via the PowerShell wrapper:
   -NullifierSecret YOUR_FIELD_DECIMAL
 ```
 
+
+
+## Private proof-generation workspaces
+
+The `generate` command runs every request in a fresh, private temporary
+workspace. Circuit sources are copied into that workspace, so helper and
+prover `Prover.toml` inputs, Nargo witnesses, and Barretenberg intermediates
+never modify the checked-out circuit directories or collide with concurrent
+requests. The temporary workspace is removed after success or failure.
+
+Only the public proof and public-input artifacts are copied to the requested
+output directory (or the command's default generated-artifact directory).
+Treat output directories as durable public artifacts; do not place secrets or
+private witness material there. The private temporary workspace is not
+configurable and is always cleaned up by the generator.
+
 ## Browser Prover
 
 The React app serves the compiled circuit artifacts from:
