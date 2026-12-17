@@ -120,6 +120,7 @@ def build_reconcile_batch_report(
 from idempotency import (
     IntentConflictError,
     idempotent,
+    legacy_registration_intent_digest,
     persist_registration_intent,
     registration_intent_digest,
 )
@@ -1804,8 +1805,20 @@ def create_app() -> Flask:
                 source_address=validated_source_address,
                 contract_id=validated_contract_id,
             )
+            legacy_intent_digest = legacy_registration_intent_digest(
+                video_hash=video_hash,
+                metadata_hash=metadata_hash,
+                proof_id=proof_id,
+                tier=tier,
+                source_address=validated_source_address,
+                contract_id=validated_contract_id,
+            )
             try:
-                persist_registration_intent(normalized_tx_hash, intent_digest)
+                persist_registration_intent(
+                    normalized_tx_hash,
+                    intent_digest,
+                    legacy_intent_digest=legacy_intent_digest,
+                )
             except IntentConflictError:
                 return jsonify({
                     "error": "transaction hash is already bound to a different registration intent",
