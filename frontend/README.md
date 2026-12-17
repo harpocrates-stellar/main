@@ -73,6 +73,10 @@ Run the Vitest and React Testing Library suite:
 npm test
 ```
 
+Canonical proof-manifest serialization and hashing follow the shared contract
+and vectors documented in
+[Canonical JSON Hashing](../docs/canonical-json-hashing.md).
+
 ## Evidence Studio & Recovery
 
 The Evidence Studio (`useEvidence` hook and `StudioView`) allows users to upload source videos, configure identity tiers, and record evidence notes:

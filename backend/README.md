@@ -24,7 +24,9 @@ embedded `video/mp4` artifact. The encoder writes two layers:
 
 Response headers include the source video hash, embedded video hash, and
 canonical metadata hash. The frontend registers the embedded video hash on
-Stellar.
+Stellar. The shared canonical JSON encoding and cross-workspace conformance
+vectors are documented in
+[Canonical JSON Hashing](../docs/canonical-json-hashing.md).
 
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.

@@ -1,5 +1,6 @@
 import type { IdentityTier } from './metadata.js'
 import { ALLOWED_TIERS } from './metadata.js'
+import { canonicalJson } from './hashing.js'
 
 /**
  * Portable, versioned proof manifest matching the frontend `ProofManifest` type.
@@ -121,7 +122,7 @@ function sortKeys(value: unknown): any {
  * engines, which is critical for downstream hash verification.
  */
 export function serializeManifest(manifest: ProofManifest): string {
-  return JSON.stringify(manifest, Object.keys(manifest).sort())
+  return canonicalJson(manifest)
 }
 
 export const MAX_MANIFEST_BYTES = 1024 * 1024
