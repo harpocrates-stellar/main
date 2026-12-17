@@ -1609,8 +1609,26 @@ def create_app() -> Flask:
                         
                     results.append({"videoHash": video_hash, "proofId": proof_id, "status": status, "events": events, "index": idx})
             except Exception as e:
-                # Catch dependency failure (e.g. database down) gracefully for the batch item
-                results.append({"videoHash": video_hash, "proofId": proof_id, "status": "dependency_failure", "error": str(e), "index": idx})
+                # Catch dependency failure (e.g. database down) gracefully for the batch item.
+                # Log the real exception under the request ID for server-side diagnosis but
+                # never expose raw driver messages or hostnames to callers.
+                log_structured(
+                    LOGGER,
+                    logging.ERROR,
+                    {
+                        "event": "verify_batch_dependency_failure",
+                        "request_id": request_id(),
+                        "index": idx,
+                        "error": redact_sensitive(str(e)),
+                    },
+                )
+                results.append({
+                    "videoHash": video_hash,
+                    "proofId": proof_id,
+                    "status": "dependency_failure",
+                    "error": DEPENDENCY_UNAVAILABLE,
+                    "index": idx,
+                })
 
         return jsonify({"ok": True, "results": results})
 
