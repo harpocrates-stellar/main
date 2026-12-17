@@ -352,8 +352,11 @@ or via the PowerShell wrapper:
 .\zk\noir\scripts\generate-silent-witness-wsl.ps1 `
   -VideoHash YOUR_32_BYTE_HEX `
   -CredentialSecret YOUR_FIELD_DECIMAL `
-  -NullifierSecret YOUR_FIELD_DECIMAL
+  -NullifierSecret YOUR_FIELD_DECIMAL `
+  -VerifierScope 0 `
+  -Epoch 0
 ```
+The WSL wrapper forwards `-VerifierScope` and `-Epoch` explicitly (`--verifier-scope`, `--epoch`) to `build_circuits.py generate`, and resolves `nargo` and `bb` from `NARGO_BIN`/`BB_BIN`, `$HOME/.nargo/bin`, `$HOME/.bb`, or `PATH` (enforcing the versions pinned in `zk/toolchain.lock.json`).
 
 ## Browser Prover
 
