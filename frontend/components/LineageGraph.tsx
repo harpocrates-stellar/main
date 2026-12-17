@@ -144,6 +144,7 @@ export const LineageGraph: React.FC<LineageGraphProps> = ({
   // Keep focus valid when nodes change.
   useEffect(() => {
     if (focusedId && !indexById.has(focusedId)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- keep selection valid when the node list changes
       setFocusedId(flatNodes.length > 0 ? flatNodes[0].id : null);
     }
   }, [flatNodes, indexById, focusedId]);
@@ -346,6 +347,7 @@ export default function LineageGraphSvg({ nodes, edges, workerFactory }: Lineage
   const workerRef = useRef<Worker | null>(null);
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- reset render state before starting a new worker layout
     setStatus("loading");
     setLayout(null);
     setErrorMessage(null);

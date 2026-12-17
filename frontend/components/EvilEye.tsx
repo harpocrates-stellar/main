@@ -70,7 +70,6 @@ export default function EvilEye({
       ctx.globalAlpha = 1;
       ctx.fill();
 
-      const ange = time * 0.001 * speed;
       ctx.beginPath();
       ctx.arc(Math.cos(angle) * 4, 0, pupilRadius, 0, Math.PI * 2);
       ctx.fillStyle = color;

@@ -94,13 +94,15 @@ function App() {
   } = useWallet();
   const evidence = useEvidence();
   const verification = useVerification();
+  const { cancelProving } = evidence;
+  const { loadSharedVerification } = verification;
 
   useEffect(() => {
     const syncViewFromLocation = () => {
       const nextView = initialView();
       if (nextView === currentViewRef.current) return;
 
-      evidence.cancelProving();
+      cancelProving();
       currentViewRef.current = nextView;
       setCurrentView(nextView);
     };
@@ -111,14 +113,15 @@ function App() {
       window.removeEventListener("popstate", syncViewFromLocation);
       window.removeEventListener("hashchange", syncViewFromLocation);
     };
-  }, [evidence.cancelProving]);
+  }, [cancelProving]);
 
   useEffect(() => {
     if (!sharePayload) return;
     currentViewRef.current = "verify";
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- a share link always opens the verification view
     setCurrentView("verify");
-    void verification.loadSharedVerification(sharePayload);
-  }, [sharePayload, verification.loadSharedVerification]);
+    void loadSharedVerification(sharePayload);
+  }, [sharePayload, loadSharedVerification]);
 
   const liveStatus = useLiveRegion();
   const liveAlert = useLiveRegion();

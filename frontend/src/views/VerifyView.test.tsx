@@ -4,8 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { VerifyView } from './VerifyView'
 import type { UseVerificationReturn } from '../hooks/useVerification'
 import { useIssuerTrust } from '../hooks/useIssuerTrust'
-import { STELLAR_STRKEY_LENGTH, type IssuerTrust } from '../provenance/issuerTrust'
-import type { ChainProofRecord } from '../stellarTypes'
+import type { IssuerTrust } from '../provenance/issuerTrust'
 
 vi.mock('../hooks/useIssuerTrust', () => ({
   useIssuerTrust: vi.fn(),

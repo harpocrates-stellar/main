@@ -17,7 +17,6 @@ import type {
   SilentWitnessProof,
   Stage,
   UploadAdmissionState,
-  UploadErrorKind,
 } from '../types'
 import type { RegisterProofResult } from '../stellarTypes'
 import type { HashProgress } from '../utils'
@@ -208,12 +207,6 @@ export function useEvidence(): UseEvidenceReturn {
   const [evidenceNotes, setEvidenceNotesState] = useState<string>('')
   const evidenceNotesRef = useRef<string>('')
   const notesEditSeqRef = useRef<number>(0)
-  const reviewedFileRef = useRef<{
-    file: File
-    name: string
-    size: number
-    lastModified: number
-  } | null>(null)
   const [registration, setRegistration] = useState<RegisterProofResult | null>(null)
   const [networkMismatch, setNetworkMismatch] = useState<string | null>(null)
   const [review, setReview] = useState<EvidenceReviewSnapshot | null>(null)

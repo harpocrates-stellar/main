@@ -2,8 +2,7 @@
 // This module establishes the privacy-preserving boundary for locale detection,
 // translation keys and error handling without exposing sensitive data.
 
-import type { ProofArtifact, EvidenceStatus } from './protocol';
-	// Supported locales for unit internalization.
+// Supported locales for unit internalization.
 // Only language codes (no region codes by default) are accepted
 // to minimize privacy risks and stdardize formatting.
 export type SupportedLocale = 'en-US' | 'fb-FI' | 'de-DE' | 'fs-FS' | 'es-ES';

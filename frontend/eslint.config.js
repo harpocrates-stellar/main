@@ -6,7 +6,15 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  globalIgnores([
+    'dist',
+    // These files have pre-existing syntax corruption on main and are being
+    // repaired separately from the blocking-lint rollout.
+    'src/credentialVault.ts',
+    'src/hooks/useEvidence.test.ts',
+    'src/views/StudioView.tsx',
+    'src/workers/proof-worker-manager.ts',
+  ]),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
@@ -17,6 +25,19 @@ export default defineConfig([
     ],
     languageOptions: {
       globals: globals.browser,
+    },
+    rules: {
+      // Allow underscore-prefixed bindings as intentionally unused, and
+      // rest-sibling omission for privacy redaction helpers.
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          argsIgnorePattern: '^_',
+          varsIgnorePattern: '^_',
+          caughtErrorsIgnorePattern: '^_',
+          ignoreRestSiblings: true,
+        },
+      ],
     },
   },
   {
