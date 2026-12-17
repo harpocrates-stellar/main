@@ -29,13 +29,30 @@ ALLOWED_TIERS = {"silent", "source", "seal"}
 _HEX_32_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 
 
+def canonical_json(value: Any) -> bytes:
+    """Encode a JSON value as canonical UTF-8 JSON bytes.
+
+    Object keys are sorted recursively, separators are compact, and non-ASCII
+    characters are emitted as raw UTF-8 so the encoding matches the CLI and
+    frontend serializers. Non-finite numbers (NaN, +/-Infinity) are rejected
+    because they are not representable in canonical JSON.
+    """
+    return json.dumps(
+        value,
+        separators=(",", ":"),
+        sort_keys=True,
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
 def canonical_metadata_hash(metadata: dict[str, Any]) -> str:
     """Returns the canonical deterministic hash for any supported metadata."""
-    return hashlib.sha256(_canonical_json(metadata)).hexdigest()
+    return hashlib.sha256(canonical_json(metadata)).hexdigest()
 
 
 def _canonical_json(metadata: dict[str, Any]) -> bytes:
-    return json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return canonical_json(metadata)
 
 
 def _is_hex_32(value: Any) -> bool:

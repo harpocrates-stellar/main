@@ -1,0 +1,109 @@
+{
+  "fixtureVersion": 1,
+  "protocol": "harpocrates-canonical-json-hash-v1",
+  "description": "Shared canonical JSON hashing vectors for backend, CLI, and frontend. Canonical form: lexicographically sorted object keys at every depth, compact separators, raw UTF-8 (no ASCII escaping), and non-finite numbers rejected.",
+  "nonFiniteMarker": {
+    "key": "$nonFinite",
+    "values": [
+      "NaN",
+      "Infinity",
+      "-Infinity"
+    ]
+  },
+  "validVectors": [
+    {
+      "name": "nested-objects-and-scalars",
+      "input": {
+        "z": 1,
+        "a": {
+          "d": 4,
+          "c": [
+            3,
+            {
+              "f": 6,
+              "e": 5
+            }
+          ]
+        },
+        "m": [
+          true,
+          false,
+          null,
+          "text"
+        ]
+      },
+      "canonical": "{\"a\":{\"c\":[3,{\"e\":5,\"f\":6}],\"d\":4},\"m\":[true,false,null,\"text\"],\"z\":1}",
+      "sha256": "9cbd117a6ec9494498555f10f3798b0ca69e76549992f2920d6fcc92d0d59c1e"
+    },
+    {
+      "name": "unicode-values-and-keys",
+      "input": {
+        "emoji": "🔐",
+        "escaped": "line\nbreak\t\"quote\"\\backslash",
+        "greek": {
+          "Ω": "omega",
+          "α": "alpha"
+        },
+        "nested": {
+          "café": "naïve",
+          "中文": "证据",
+          "zero": 0
+        }
+      },
+      "canonical": "{\"emoji\":\"🔐\",\"escaped\":\"line\\nbreak\\t\\\"quote\\\"\\\\backslash\",\"greek\":{\"Ω\":\"omega\",\"α\":\"alpha\"},\"nested\":{\"café\":\"naïve\",\"zero\":0,\"中文\":\"证据\"}}",
+      "sha256": "925b4b3846bb1475425829ef4c91d6669de90f4837b6e9b16a862d9aa890178d"
+    },
+    {
+      "name": "arrays-preserve-order",
+      "input": {
+        "items": [
+          {
+            "b": 1,
+            "a": 2
+          },
+          {
+            "d": 4,
+            "c": 3
+          }
+        ],
+        "ordered": [
+          3,
+          1,
+          2
+        ]
+      },
+      "canonical": "{\"items\":[{\"a\":2,\"b\":1},{\"c\":3,\"d\":4}],\"ordered\":[3,1,2]}",
+      "sha256": "3a76ee31a6c45621df029d767da6580c8d66796bc7ec8beb07667a86f7b4f87a"
+    }
+  ],
+  "rejectedVectors": [
+    {
+      "name": "top-level-nan",
+      "input": {
+        "$nonFinite": "NaN"
+      }
+    },
+    {
+      "name": "nested-positive-infinity",
+      "input": {
+        "outer": {
+          "values": [
+            1,
+            {
+              "$nonFinite": "Infinity"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "nested-negative-infinity",
+      "input": {
+        "outer": {
+          "$nonFinite": "-Infinity"
+        },
+        "label": "x"
+      }
+    }
+  ]
+}

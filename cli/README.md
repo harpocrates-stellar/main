@@ -88,6 +88,11 @@ sign the result with your own C2PA signer. Missing `--manifest` or an `--output`
 deterministic, so the same manifest and receipt always produce the same bytes
 (reproducible in CI via `devx/validate_c2pa_fixture.py`).
 
+Canonical JSON serialization and hashing (`canonicalJson`, `canonicalHash`,
+`canonicalMetadataHash`, and `serializeManifest`) follows the shared contract
+and conformance vectors documented in
+[Canonical JSON Hashing](../docs/canonical-json-hashing.md).
+
 For reproducible, network-free manifest and status fixtures, run from `cli/`:
 
 ```sh

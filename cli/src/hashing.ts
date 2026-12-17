@@ -7,40 +7,50 @@ export function sha256(data: string | Uint8Array): string {
 
 /**
  * Serialise a JSON-serialisable value with recursive dictionary-key
- * sorting and no extra whitespace. This matches Python's
- * `json.dumps(v, sort_keys=True, separators=(',', ':'))`.
+ * sorting, compact separators, and raw UTF-8 output. This matches the
+ * backend and frontend canonical JSON encoders. Non-finite numbers are
+ * rejected because canonical JSON cannot represent them.
  */
-function canonicalize(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null) {
     return 'null'
   }
 
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('canonical JSON does not support non-finite numbers')
+    }
+    return JSON.stringify(value)
+  }
+
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value)
+  }
+
   if (Array.isArray(value)) {
-    return '[' + value.map((item) => canonicalize(item)).join(',') + ']'
+    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']'
   }
 
   if (typeof value === 'object') {
     const obj = value as Record<string, unknown>
     const keys = Object.keys(obj).sort()
-    const entries = keys.map((key) => JSON.stringify(key) + ':' + canonicalize(obj[key]))
+    const entries = keys.map((key) => JSON.stringify(key) + ':' + canonicalJson(obj[key]))
     return '{' + entries.join(',') + '}'
   }
 
-  // Primitives (string, number, boolean) and anything JSON.stringify
-  // handles directly (including undefined -> undefined, but callers pass
-  // JSON-serialisable values).
-  return JSON.stringify(value)
+  throw new Error(`canonical JSON does not support value of type ${typeof value}`)
 }
 
 /**
  * Produce a canonical SHA-256 hex digest of a JSON-serialisable value.
  *
- * The value is serialised with recursive dictionary-key sorting and
- * no extra whitespace – the same encoding convention used by the
- * Harpocrates backend and contract layers.
+ * The value is serialised with recursive dictionary-key sorting,
+ * compact separators, raw UTF-8, and non-finite number rejection –
+ * the same encoding convention used by the Harpocrates backend and
+ * frontend layers.
  */
 export function canonicalHash(value: unknown): string {
-  return sha256(canonicalize(value))
+  return sha256(canonicalJson(value))
 }
 
 /**

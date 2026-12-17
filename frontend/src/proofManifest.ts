@@ -1,6 +1,50 @@
+import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js'
 import type { IdentityTier } from './stellarTypes'
 
 const MANIFEST_VERSION = 2
+
+/**
+ * Serialise a JSON-serialisable value with recursive dictionary-key sorting,
+ * compact separators, and raw UTF-8 output. Non-finite numbers are rejected
+ * because canonical JSON cannot represent them.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null) {
+    return 'null'
+  }
+
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new Error('canonical JSON does not support non-finite numbers')
+    }
+    return JSON.stringify(value)
+  }
+
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value)
+  }
+
+  if (Array.isArray(value)) {
+    return '[' + value.map((item) => canonicalJson(item)).join(',') + ']'
+  }
+
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    const keys = Object.keys(obj).sort()
+    const entries = keys.map((key) => JSON.stringify(key) + ':' + canonicalJson(obj[key]))
+    return '{' + entries.join(',') + '}'
+  }
+
+  throw new Error(`canonical JSON does not support value of type ${typeof value}`)
+}
+
+/** Produce a canonical SHA-256 hex digest of a JSON-serialisable value. */
+export function canonicalJsonHash(value: unknown): string {
+  const bytes = new TextEncoder().encode(canonicalJson(value))
+  const digest = nobleSha256.create()
+  digest.update(bytes)
+  return Array.from(digest.digest(), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 
 export type ProofManifest = {
   protocol: 'harpocrates'
@@ -98,7 +142,7 @@ export function createProofManifest(input: ProofManifestInput): ProofManifest {
  * engines, which is critical for downstream hash verification.
  */
 export function serializeManifest(manifest: ProofManifest): string {
-  return JSON.stringify(manifest, Object.keys(manifest).sort())
+  return canonicalJson(manifest)
 }
 
 /**
