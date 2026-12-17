@@ -13,6 +13,7 @@ from capture_attestation import (
 from issuer_key_transparency import (
     DEFAULT_FRESHNESS_SECONDS,
     HIGH_ASSURANCE_FRESHNESS_SECONDS,
+    MAX_EXPLANATION_EVENTS,
     ConsistencyProofBundle,
     DirectoryCache,
     DirectoryCheckpoint,
@@ -33,6 +34,7 @@ from issuer_key_transparency import (
     advance_tree_head,
     build_consistency_proof_bundle,
     canonicalize_consistency_proof_bundle,
+    canonicalize_validity_explanation,
     compute_tree_head,
     consistency_proof_bundle_hash,
     create_activation_event,
@@ -40,6 +42,7 @@ from issuer_key_transparency import (
     detect_rollback,
     evaluate_captured_evidence,
     event_hash,
+    explain_historical_key_validity,
     export_offline_trust_snapshot,
     import_offline_trust_snapshot,
     key_valid_for_historical_signature,

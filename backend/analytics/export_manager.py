@@ -31,12 +31,14 @@ except ImportError:
 
 
 EXPORT_FORMAT_VERSION = "1.0.0"
+# Alias used by export receipt tests (keeps the receipt_version field stable).
+EXPORT_RECEIPT_VERSION = EXPORT_FORMAT_VERSION
 TENANT_EXPORT_MANIFEST_VERSION = "1.0.0"
 MANIFEST_DIGEST_PREFIX = "mft-v1:"
 MANIFEST_DOMAIN_SEPARATOR = "harpocrates-tenant-export-manifest-v1:"
 REDACTION_POLICY_DIGEST_PREFIX = "rpol-v1:"
 REDACTION_POLICY_DOMAIN_SEPARATOR = "harpocrates-redaction-policy-v1:"
-EXPORT_POLICY_REVISION_PREFIX = "epr-v1:"
+EXPORT_POLICY_REVISION_PREFIX = "pol-v1:"
 
 # Default upper bound on a single export's date range (90 days in seconds).
 # Requests exceeding this are rejected before any storage access.
@@ -252,6 +254,9 @@ class ExportArtifact:
     display_label: Optional[str] = None
     # Verifiable tenant data export manifest binding record classes and redaction policy.
     manifest: Optional["TenantExportManifest"] = None
+    # Completion receipt: scope metadata, policy revision, counts, and output digest.
+    # Never contains raw entry values; privacy-safe for client responses.
+    receipt: Optional[dict] = None
 
 
 def _canonical_json(obj: Any) -> str:
@@ -515,10 +520,6 @@ def verify_tenant_export_manifest(
 
     return (len(errors) == 0, errors)
 
-    # Completion receipt (see docs/analytics-export-receipts.md). Metadata only:
-    # scope, policy revision, counts and the output digest, never entries.
-    receipt: dict[str, Any] | None = None
-
 
 def resolve_consent_state(entries: List[LogEntry]) -> Tuple[Optional[str], str]:
     """Derive the consent policy revision and state for a set of entries.
@@ -708,8 +709,10 @@ class ExportManager:
                 return None, "analytics_store_unavailable", 0
             if entries is not None:
                 entries_filtered = list(entries)
+                entry_source = "explicit"
             else:
                 entries_filtered = list(self._processor._entries[:])
+                entry_source = "processor"
 
             # Apply date-range filter before any other processing.
             if bounded_start is not None:
@@ -717,6 +720,9 @@ class ExportManager:
             if bounded_end is not None:
                 entries_filtered = [e for e in entries_filtered if e.timestamp_epoch_seconds <= bounded_end]
 
+            # Record candidate count after date-range filtering, before any export-safe or limit filtering.
+            # When export_token is not verified, suppress count for privacy.
+            candidate_count: Optional[int] = len(entries_filtered) if export_token_verified else None
             if not policy.include_sampled_out_events:
                 entries_filtered = [e for e in entries_filtered if e.export_safe]
             if validate_log_export_safety is not None:
@@ -743,12 +749,12 @@ class ExportManager:
                 )
             except Exception:
                 return None, "analytics_store_unavailable", 0
-            consent_revision, consent_state = resolve_consent_state(entries_filtered)
+            exported_entries = entries_filtered[:count]
+            consent_revision, consent_state = resolve_consent_state(exported_entries)
             payload_bytes = len(serialized.encode("utf-8"))
             output_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
             checksum = output_digest[:16]
             artifact_id = self.generate_export_id()
-            exported_entries = entries_filtered[:count]
             record_classes = [classify_record_class(e) for e in exported_entries]
             redaction_version = "harpocrates-redaction-v1"
             manifest = build_tenant_export_manifest(
@@ -779,6 +785,36 @@ class ExportManager:
                 display_label=sanitize_display_label(display_label) if export_token_verified else None,
                 manifest=manifest,
             )
+            # Build a privacy-safe completion receipt. Never include raw entry values.
+            _req_max: Optional[int] = (
+                requested_max_entries
+                if isinstance(requested_max_entries, int) and not isinstance(requested_max_entries, bool)
+                else None
+            )
+            artifact.receipt = {
+                "receipt_version": EXPORT_RECEIPT_VERSION,
+                "artifact_id": artifact_id,
+                "completed_at_epoch_seconds": artifact.generated_at_epoch_seconds,
+                "scope": {
+                    "entry_source": entry_source,
+                    "requested_max_entries": _req_max,
+                    "candidate_count": candidate_count,
+                    "exported_count": count,
+                    "max_entries": policy.max_artifacts_per_export,
+                    "max_bytes": policy.max_artifact_bytes,
+                    "include_sampled_out_events": policy.include_sampled_out_events,
+                    "export_token_verified": export_token_verified,
+                    "compress": use_compress,
+                    "rollout_phase": rollout_phase,
+                },
+                "policy_revision": export_policy_revision(policy),
+                "consent_policy_revision": consent_revision,
+                "consent_schema_version": CONSENT_SCHEMA_VERSION,
+                "redaction_version": redaction_version,
+                "format_version": artifact.schema_version,
+                "output_digest": "sha256:" + output_digest,
+                "payload_bytes": payload_bytes,
+            }
             if len(self._artifacts) >= self._max_artifacts_memory:
                 if self._artifact_queue:
                     oldest_id = self._artifact_queue.pop(0)

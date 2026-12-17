@@ -422,3 +422,80 @@ def sweep_job_files(
 
 purge_stale_job_files = sweep_job_files
 
+
+# ---------------------------------------------------------------------------
+# Atomic write helpers
+# ---------------------------------------------------------------------------
+
+import errno as _errno
+import os as _os
+
+
+def atomic_write_blob_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    quota_bytes: int | None = None,
+) -> Path:
+    """Write *data* to *path* atomically via a sibling temporary file.
+
+    Raises :class:`~evidence_storage.StorageQuotaExhaustedError` when
+    *quota_bytes* is set and ``len(data) > quota_bytes``.
+
+    Uses ``os.replace`` for an atomic rename so an interrupted write never
+    leaves a partial file at *path*.  Any existing file at *path* is left
+    intact if the write fails.
+    """
+    from evidence_storage import StorageQuotaExhaustedError as _QuotaError  # local import avoids cycle
+
+    if quota_bytes is not None and len(data) > quota_bytes:
+        raise _QuotaError(
+            f"blob ({len(data)} bytes) exceeds quota ({quota_bytes} bytes)"
+        )
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / (path.name + ".tmp")
+    fd = None
+    try:
+        raw_fd = _os.open(str(tmp), _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
+        f = _os.fdopen(raw_fd, "wb")
+        try:
+            f.write(data)
+        finally:
+            f.close()
+        _os.replace(str(tmp), str(path))
+    except OSError as exc:
+        try:
+            Path(tmp).unlink(missing_ok=True)
+        except OSError:
+            pass
+        if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", None)):
+            raise _QuotaError(str(exc)) from exc
+        raise
+    return path
+
+
+def classify_storage_exception(exc: Exception) -> Exception:
+    """Classify an OSError into a typed storage exception.
+
+    Returns a :class:`~evidence_storage.StorageQuotaExhaustedError` for
+    ENOSPC / EDQUOT errors, or a :class:`~evidence_storage.StorageIOUnavailableError`
+    for all other failures.  The returned exception carries a stable
+    ``reason_code`` and never echoes filesystem paths in its string
+    representation.
+    """
+    from evidence_storage import (  # local import avoids cycle
+        StorageQuotaExhaustedError as _QuotaError,
+        StorageIOUnavailableError as _IOError,
+    )
+
+    if isinstance(exc, OSError):
+        if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", None)):
+            # Suppress the OS error message: it may contain filesystem paths.
+            err = _QuotaError("Storage quota exhausted")
+            return err
+
+    err = _IOError("Storage I/O unavailable")
+    return err
+

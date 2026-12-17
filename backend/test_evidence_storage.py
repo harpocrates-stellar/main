@@ -19,6 +19,33 @@ from blob_store import BlobStore, StorageConfig, _collect_protected_paths, _path
 
 
 # ---------------------------------------------------------------------------
+# FakeConnection — in-memory DB stub for evidence_storage tests
+# ---------------------------------------------------------------------------
+
+
+class FakeConnection:
+    """In-memory stub that records blob metadata written via evidence_storage."""
+
+    def __init__(self) -> None:
+        self._blobs: dict[str, dict] = {}
+
+    def store_blob_info(self, content_hash: str, info: dict) -> None:
+        self._blobs[content_hash] = dict(info)
+
+    def get_blob_info(self, content_hash: str) -> dict | None:
+        return dict(self._blobs[content_hash]) if content_hash in self._blobs else None
+
+    def execute(self, query: str, params: tuple = ()) -> "FakeConnection":  # noqa: ARG002
+        return self
+
+    def fetchone(self) -> None:
+        return None
+
+    def fetchall(self) -> list:
+        return []
+
+
+# ---------------------------------------------------------------------------
 # assert_safe_destination — core path-alias checks
 # ---------------------------------------------------------------------------
 

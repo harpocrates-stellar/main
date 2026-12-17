@@ -31,6 +31,7 @@ SUPPORTED_VERSIONS = {1}
 
 MAX_ACTIVE_KEYS = 8
 MAX_EXPLANATION_EVENTS = 16
+MAX_EXPLANATION_BYTES = 32_768  # 32 KiB upper bound on a canonical validity explanation
 MAX_EVENTS = 10_000
 DEFAULT_CONSISTENCY_MAX_EVENTS = 1_000
 MAX_CONSISTENCY_EVENT_BYTES = 16_384
@@ -1655,4 +1656,230 @@ def compare_issuer_trust(
         current_verified_at=current.verified_at,
         successor_key_id=current.successor_key_id,
         reason_hash=current.reason_hash,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Policy versioning
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class PolicyVersion:
+    """Identifies a specific version of the issuer transparency policy."""
+
+    version: int
+    protocol: str = PROTOCOL
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"protocol": self.protocol, "version": self.version}
+
+
+# ---------------------------------------------------------------------------
+# Directory import preview
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DirectoryImportPreview:
+    """Preview of events that would be applied when importing a directory snapshot.
+
+    Used by :func:`preview_directory_import` to allow callers to inspect the
+    effect of an import before committing to it.
+    """
+
+    organization_identity_hash: str
+    event_count: int
+    events: tuple[DirectoryEvent, ...]
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "organizationIdentityHash": self.organization_identity_hash,
+            "eventCount": self.event_count,
+            "warnings": list(self.warnings),
+        }
+
+
+def preview_directory_import(
+    organization_identity_hash: str,
+    events: list[DirectoryEvent],
+) -> "DirectoryImportPreview":
+    """Return a preview of events that would be applied when importing.
+
+    Does not mutate any directory state; callers may inspect the result
+    and decide whether to proceed with :func:`rebuild_directory`.
+    """
+    warnings: list[str] = []
+    if not events:
+        warnings.append("empty event list")
+    return DirectoryImportPreview(
+        organization_identity_hash=organization_identity_hash,
+        event_count=len(events),
+        events=tuple(events),
+        warnings=tuple(warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Offline trust snapshot export / import
+# ---------------------------------------------------------------------------
+
+def export_offline_trust_snapshot(
+    directory: IssuerDirectory,
+    *,
+    timestamp: int | None = None,
+    signature_hash: str | None = None,
+) -> dict[str, Any]:
+    """Serialize the directory state for offline / air-gapped verification.
+
+    The snapshot contains only public key material and audit-safe metadata;
+    it never includes private keys, witness values, or media bytes.
+    """
+    import time as _time
+
+    ts = timestamp if timestamp is not None else int(_time.time())
+    events_data = [
+        {
+            "eventType": e.event_type.value,
+            "sequence": e.sequence,
+            "timestamp": e.timestamp,
+            "organizationIdentityHash": e.organization_identity_hash,
+            "keyId": e.key_id,
+            "publicKeyHash": e.public_key_hash,
+            "previousEventHash": e.previous_event_hash,
+        }
+        for e in directory.events
+    ]
+    snapshot: dict[str, Any] = {
+        "protocol": SNAPSHOT_PROTOCOL,
+        "version": VERSION,
+        "organizationIdentityHash": directory.organization_identity_hash,
+        "exportedAt": ts,
+        "treeHead": directory.tree_head(),
+        "eventCount": len(directory.events),
+        "events": events_data,
+    }
+    if signature_hash is not None:
+        snapshot["signatureHash"] = signature_hash
+    return snapshot
+
+
+def import_offline_trust_snapshot(snapshot: dict[str, Any]) -> IssuerDirectory:
+    """Reconstruct a :class:`IssuerDirectory` from an offline trust snapshot.
+
+    Raises :class:`TransparencyError` when the snapshot is structurally invalid,
+    uses an unsupported protocol/version, or fails internal consistency checks.
+    """
+    if not isinstance(snapshot, dict):
+        raise TransparencyError("snapshot must be a JSON object")
+    protocol = snapshot.get("protocol")
+    if protocol != SNAPSHOT_PROTOCOL:
+        raise TransparencyError(
+            f"unsupported snapshot protocol {protocol!r}; expected {SNAPSHOT_PROTOCOL!r}"
+        )
+    version = snapshot.get("version")
+    if version not in SUPPORTED_VERSIONS:
+        raise TransparencyError(
+            f"unsupported snapshot version {version!r}; supported: {SUPPORTED_VERSIONS}"
+        )
+    org_hash = snapshot.get("organizationIdentityHash")
+    if not isinstance(org_hash, str):
+        raise TransparencyError("snapshot missing organizationIdentityHash")
+
+    raw_events = snapshot.get("events", [])
+    events: list[DirectoryEvent] = []
+    for raw in raw_events:
+        try:
+            evt = DirectoryEvent(
+                event_type=EventType(raw["eventType"]),
+                sequence=int(raw["sequence"]),
+                timestamp=int(raw["timestamp"]),
+                organization_identity_hash=str(raw["organizationIdentityHash"]),
+                key_id=str(raw["keyId"]),
+                public_key_hash=str(raw["publicKeyHash"]),
+                previous_event_hash=str(raw["previousEventHash"]),
+            )
+            events.append(evt)
+        except (KeyError, ValueError) as exc:
+            raise TransparencyError(f"malformed snapshot event: {exc}") from exc
+
+    return rebuild_directory(org_hash, events)
+
+
+# ---------------------------------------------------------------------------
+# Captured-evidence trust evaluation
+# ---------------------------------------------------------------------------
+
+def evaluate_captured_evidence(
+    attestation: Any,
+    directory: IssuerDirectory,
+    *,
+    verified_at: int | None = None,
+    high_assurance: bool = False,
+) -> "IssuerTrustAssessment":
+    """Evaluate the trust level of a captured-evidence attestation.
+
+    Checks whether the signing key referenced in *attestation* is currently
+    active, non-compromised, and covered by a fresh directory checkpoint.
+    Returns an :class:`IssuerTrustAssessment` with the outcome.
+
+    Parameters
+    ----------
+    attestation:
+        A capture attestation object (duck-typed; must expose ``key_id`` and
+        ``signature_timestamp`` attributes or dict keys).
+    directory:
+        The :class:`IssuerDirectory` to evaluate against.
+    verified_at:
+        The epoch-second timestamp to use as "now". Defaults to the current
+        wall clock when ``None``.
+    high_assurance:
+        When ``True``, apply the stricter high-assurance freshness window.
+    """
+    import time as _time
+
+    now = verified_at if verified_at is not None else int(_time.time())
+
+    if isinstance(attestation, dict):
+        key_id = str(attestation.get("key_id", ""))
+        sig_ts = int(attestation.get("signature_timestamp", now))
+        org_hash = str(attestation.get("organization_identity_hash", ""))
+    else:
+        key_id = str(getattr(attestation, "key_id", ""))
+        sig_ts = int(getattr(attestation, "signature_timestamp", now))
+        org_hash = str(getattr(attestation, "organization_identity_hash", ""))
+
+    key = directory.keys.get(key_id)
+    if key is None:
+        return IssuerTrustAssessment(
+            key_id=key_id,
+            organization_identity_hash=org_hash or directory.organization_identity_hash,
+            state=TrustState.UNTRUSTED,
+            reason=TrustChangeReason.KEY_UNKNOWN,
+            verified_at=now,
+            signature_timestamp=sig_ts,
+            high_assurance=high_assurance,
+        )
+
+    valid = key_valid_for_historical_signature(directory, key_id, sig_ts)
+    compromised = key_was_compromised_at(directory, key_id, sig_ts)
+
+    if compromised:
+        state = TrustState.UNTRUSTED
+        reason = TrustChangeReason.KEY_COMPROMISED
+    elif not valid:
+        state = TrustState.UNTRUSTED
+        reason = TrustChangeReason.KEY_ROTATED
+    else:
+        state = TrustState.TRUSTED
+        reason = TrustChangeReason.UNCHANGED
+
+    return IssuerTrustAssessment(
+        key_id=key_id,
+        organization_identity_hash=org_hash or directory.organization_identity_hash,
+        state=state,
+        reason=reason,
+        verified_at=now,
+        signature_timestamp=sig_ts,
+        key_status=key.status,
+        high_assurance=high_assurance,
     )

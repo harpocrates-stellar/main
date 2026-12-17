@@ -1523,3 +1523,349 @@ class ResumableUploadSessionStore:
         except SessionNotFoundError:
             return
         shutil.rmtree(session_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Upload integrity report
+# ---------------------------------------------------------------------------
+
+INTEGRITY_REPORT_SCHEMA_VERSION: str = "1.0"
+
+# Byte-count comparison status codes.
+BYTE_COUNT_STATUS_MATCHED: str = "matched"
+BYTE_COUNT_STATUS_UNDERFLOW: str = "underflow"
+BYTE_COUNT_STATUS_OVERFLOW: str = "overflow"
+BYTE_COUNT_STATUS_UNKNOWN: str = "unknown"
+
+# Digest comparison status codes.
+DIGEST_STATUS_MATCHED: str = "matched"
+DIGEST_STATUS_MISMATCH: str = "mismatch"
+DIGEST_STATUS_UNAVAILABLE: str = "unavailable"
+DIGEST_STATUS_UNVERIFIED: str = "unverified"
+
+# Regex used to validate session IDs. Only hex UUIDs and simple slug-style
+# identifiers are accepted.  Any path-traversal characters are rejected.
+_SESSION_ID_SAFE_RE = re.compile(r'^[0-9a-zA-Z][0-9a-zA-Z\-_]{0,127}$')
+
+
+@dataclass
+class ChunkIntegrityRecord:
+    """Per-chunk byte-count and digest status."""
+
+    index: int
+    byte_count_status: str = BYTE_COUNT_STATUS_UNKNOWN
+    digest_status: str = DIGEST_STATUS_UNVERIFIED
+    observed_bytes: int = 0
+    observed_digest: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "byte_count_status": self.byte_count_status,
+            "digest_status": self.digest_status,
+            "observed_bytes": self.observed_bytes,
+        }
+
+
+@dataclass
+class UploadIntegrityReport:
+    """Offline integrity report for a failed or completed upload session.
+
+    Contains only stable, privacy-safe metadata: counts, digests, and
+    status codes.  Never includes raw payload bytes, filesystem paths,
+    private filenames, or any value derived from the uploaded content
+    beyond its digest.
+    """
+
+    schema_version: str = INTEGRITY_REPORT_SCHEMA_VERSION
+    session_id: Optional[str] = None
+    status: str = "unknown"
+    failure_reason: Optional[str] = None
+    expected_bytes: Optional[int] = None
+    observed_bytes: int = 0
+    byte_count_status: str = BYTE_COUNT_STATUS_UNKNOWN
+    expected_digest: Optional[str] = None
+    observed_digest: Optional[str] = None
+    digest_status: str = DIGEST_STATUS_UNVERIFIED
+    chunk_count: int = 0
+    missing_chunk_indices: tuple = ()
+    chunks: list = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "schema_version": self.schema_version,
+            "session_id": self.session_id,
+            "status": self.status,
+            "failure_reason": self.failure_reason,
+            "expected_bytes": self.expected_bytes,
+            "observed_bytes": self.observed_bytes,
+            "byte_count_status": self.byte_count_status,
+            "expected_digest": self.expected_digest,
+            "observed_digest": self.observed_digest,
+            "digest_status": self.digest_status,
+            "chunk_count": self.chunk_count,
+            "missing_chunk_indices": list(self.missing_chunk_indices),
+        }
+        return d
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+
+
+def _safe_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return *session_id* if it passes validation, else ``None``."""
+    if session_id is None:
+        return None
+    if not isinstance(session_id, str):
+        return None
+    if not _SESSION_ID_SAFE_RE.match(session_id):
+        return None
+    # Reject anything that looks like a path component.
+    if "/" in session_id or "\\" in session_id or ".." in session_id:
+        return None
+    return session_id
+
+
+def _classify_byte_count(
+    observed: int,
+    expected: Optional[int],
+    max_size: Optional[int] = None,
+) -> str:
+    if max_size is not None and observed > max_size:
+        return BYTE_COUNT_STATUS_OVERFLOW
+    if expected is None:
+        return BYTE_COUNT_STATUS_UNKNOWN
+    if observed == expected:
+        return BYTE_COUNT_STATUS_MATCHED
+    if observed < expected:
+        return BYTE_COUNT_STATUS_UNDERFLOW
+    return BYTE_COUNT_STATUS_OVERFLOW
+
+
+def _classify_digest(
+    observed: Optional[str],
+    expected: Optional[str],
+) -> str:
+    if expected is None or observed is None:
+        if observed is None and expected is None:
+            return DIGEST_STATUS_UNAVAILABLE
+        if observed is None:
+            return DIGEST_STATUS_UNAVAILABLE
+        return DIGEST_STATUS_UNVERIFIED
+    if observed.lower() == expected.lower():
+        return DIGEST_STATUS_MATCHED
+    return DIGEST_STATUS_MISMATCH
+
+
+def inspect_failed_upload_session(
+    session_dir: Path,
+    *,
+    session_id: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+    expected_digest: Optional[str] = None,
+    expected_chunks: Optional[int] = None,
+    chunk_expectations: Optional[dict[int, tuple[int, str]]] = None,
+    chunk_size: Optional[int] = None,
+    max_size: Optional[int] = None,
+) -> UploadIntegrityReport:
+    """Build an :class:`UploadIntegrityReport` by inspecting *session_dir*.
+
+    Privacy constraints
+    -------------------
+    * *session_id* is validated against :data:`_SESSION_ID_SAFE_RE`.  Any
+      value that looks like a path (contains ``/``, ``\\``, or ``..``) is
+      replaced with ``None`` in the report.
+    * Filesystem paths are never included in the report.
+    * Payload bytes are only processed to compute their digest.
+    * Stray files whose names do not match the ``chunk-<N>`` pattern are
+      silently ignored and never echoed in output.
+    """
+    session_dir = Path(session_dir)
+    safe_id = _safe_session_id(session_id)
+
+    report = UploadIntegrityReport(
+        session_id=safe_id,
+        expected_bytes=expected_bytes,
+        expected_digest=expected_digest.lower() if expected_digest else None,
+    )
+
+    # --- Check for missing or empty session directory ---
+    if not session_dir.exists():
+        report.status = "failed"
+        report.failure_reason = "missing_session"
+        report.observed_bytes = 0
+        report.byte_count_status = _classify_byte_count(0, expected_bytes, max_size)
+        report.digest_status = DIGEST_STATUS_UNAVAILABLE
+        if expected_chunks is not None:
+            report.missing_chunk_indices = tuple(range(expected_chunks))
+        return report
+
+    # Discover chunk files: only files matching chunk-<N> pattern.
+    chunk_re = re.compile(r'^chunk-(\d+)$')
+    chunk_files: dict[int, Path] = {}
+    for entry in session_dir.iterdir():
+        m = chunk_re.match(entry.name)
+        if m and entry.is_file():
+            chunk_files[int(m.group(1))] = entry
+
+    if not chunk_files:
+        report.status = "failed"
+        report.failure_reason = "empty_session"
+        report.observed_bytes = 0
+        report.byte_count_status = _classify_byte_count(0, expected_bytes, max_size)
+        report.digest_status = DIGEST_STATUS_UNAVAILABLE
+        if expected_chunks is not None:
+            report.missing_chunk_indices = tuple(range(expected_chunks))
+        return report
+
+    # Identify missing chunks when expected_chunks is known.
+    if expected_chunks is not None:
+        expected_indices = set(range(expected_chunks))
+        present_indices = set(chunk_files.keys())
+        missing = sorted(expected_indices - present_indices)
+    else:
+        missing = []
+
+    if missing:
+        # Can't compute a reliable digest when chunks are missing.
+        observed_bytes = sum(p.stat().st_size for p in chunk_files.values())
+        report.status = "failed"
+        report.failure_reason = "chunk_gap"
+        report.observed_bytes = observed_bytes
+        report.chunk_count = len(chunk_files)
+        report.missing_chunk_indices = tuple(missing)
+        report.byte_count_status = BYTE_COUNT_STATUS_UNKNOWN
+        report.digest_status = DIGEST_STATUS_UNVERIFIED
+        return report
+
+    # Assemble chunks in order and compute combined digest.
+    chunk_indices = sorted(chunk_files.keys())
+    combined_hasher = hashlib.sha256()
+    combined_bytes = 0
+    chunk_records: list[ChunkIntegrityRecord] = []
+
+    for idx in chunk_indices:
+        chunk_path = chunk_files[idx]
+        # Read in configurable chunk sizes to avoid loading huge files.
+        read_size = chunk_size or 65536
+        chunk_hasher = hashlib.sha256()
+        chunk_observed_bytes = 0
+        with chunk_path.open("rb") as fh:
+            while True:
+                block = fh.read(read_size)
+                if not block:
+                    break
+                chunk_hasher.update(block)
+                combined_hasher.update(block)
+                combined_bytes += len(block)
+                chunk_observed_bytes += len(block)
+
+        # Check size limit
+        if max_size is not None and combined_bytes > max_size:
+            report.status = "failed"
+            report.failure_reason = "size_limit_exceeded"
+            report.observed_bytes = combined_bytes
+            report.byte_count_status = BYTE_COUNT_STATUS_OVERFLOW
+            report.chunk_count = len(chunk_indices)
+            report.digest_status = DIGEST_STATUS_UNVERIFIED
+            return report
+
+        # Build chunk-level record.
+        chunk_digest = chunk_hasher.hexdigest()
+        chunk_rec = ChunkIntegrityRecord(
+            index=idx,
+            observed_bytes=chunk_observed_bytes,
+        )
+        if chunk_expectations is not None and idx in chunk_expectations:
+            exp_bytes, exp_digest = chunk_expectations[idx]
+            chunk_rec.byte_count_status = _classify_byte_count(chunk_observed_bytes, exp_bytes)
+            chunk_rec.digest_status = _classify_digest(chunk_digest, exp_digest)
+        else:
+            chunk_rec.byte_count_status = (
+                BYTE_COUNT_STATUS_MATCHED
+                if expected_bytes is None
+                else BYTE_COUNT_STATUS_UNKNOWN
+            )
+        chunk_rec.observed_digest = chunk_digest
+        chunk_records.append(chunk_rec)
+
+    observed_digest = combined_hasher.hexdigest()
+    report.observed_bytes = combined_bytes
+    report.observed_digest = observed_digest
+    report.chunk_count = len(chunk_indices)
+    report.chunks = chunk_records
+    report.missing_chunk_indices = ()
+
+    # Classify byte count
+    report.byte_count_status = _classify_byte_count(combined_bytes, expected_bytes, max_size)
+
+    # Classify digest
+    report.digest_status = _classify_digest(
+        observed_digest,
+        expected_digest.lower() if expected_digest else None,
+    )
+
+    # Determine overall status and failure reason
+    if report.byte_count_status == BYTE_COUNT_STATUS_OVERFLOW:
+        report.status = "failed"
+        report.failure_reason = "size_limit_exceeded"
+    elif report.byte_count_status not in (BYTE_COUNT_STATUS_MATCHED, BYTE_COUNT_STATUS_UNKNOWN):
+        report.status = "failed"
+        report.failure_reason = "byte_count_mismatch"
+    elif report.digest_status == DIGEST_STATUS_MISMATCH:
+        report.status = "failed"
+        report.failure_reason = "digest_mismatch"
+    elif report.digest_status == DIGEST_STATUS_MATCHED and report.byte_count_status == BYTE_COUNT_STATUS_MATCHED:
+        report.status = "verified"
+    elif report.digest_status in (DIGEST_STATUS_UNVERIFIED, DIGEST_STATUS_UNAVAILABLE):
+        report.status = "failed"
+        report.failure_reason = "unverified"
+    else:
+        report.status = "verified"
+
+    return report
+
+
+def build_upload_integrity_report(
+    *,
+    session_id: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+    observed_bytes: int = 0,
+    expected_digest: Optional[str] = None,
+    observed_digest: Optional[str] = None,
+    failure_reason: Optional[str] = None,
+) -> UploadIntegrityReport:
+    """Build an :class:`UploadIntegrityReport` from explicit values.
+
+    Intended for recording the outcome of admission-rejected uploads or
+    uploads that never reached the session directory.
+    """
+    safe_id = _safe_session_id(session_id)
+    byte_count_status = _classify_byte_count(observed_bytes, expected_bytes)
+    digest_status = _classify_digest(observed_digest, expected_digest)
+
+    return UploadIntegrityReport(
+        session_id=safe_id,
+        status="failed" if failure_reason else "verified",
+        failure_reason=failure_reason,
+        expected_bytes=expected_bytes,
+        observed_bytes=observed_bytes,
+        byte_count_status=byte_count_status,
+        expected_digest=expected_digest.lower() if expected_digest else None,
+        observed_digest=observed_digest.lower() if observed_digest else None,
+        digest_status=digest_status,
+    )
+
+
+def write_upload_integrity_report(
+    report: UploadIntegrityReport,
+    path: Path,
+) -> Path:
+    """Serialize *report* to JSON and write it to *path*.
+
+    Creates parent directories as needed.  Returns *path*.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(report.to_json(), encoding="utf-8")
+    return path

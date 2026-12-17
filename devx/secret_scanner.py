@@ -41,6 +41,7 @@ ALLOWLISTED_SECRET_PATHS = {
     "devx/tests/test_retain_proof_artifacts.py",
     "backend/test_redaction_adversarial.py",
     "backend/test_trace_fields.py",
+    "backend/test_tenant_export_manifest.py",
 }
 
 ALLOWLISTED_FIXTURE_PREFIXES = (
