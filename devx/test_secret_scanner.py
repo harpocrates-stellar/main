@@ -95,6 +95,39 @@ class TestSecretScanner(unittest.TestCase):
         errors = scan_file(path, baseline=baseline)
         self.assertEqual(len(errors), 0)
 
+    def test_legacy_rule_alias_only_suppresses_private_keys(self):
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".py") as f:
+            line = "S" + "A" * 55 + "\n"
+            f.write(line)
+            path = Path(f.name)
+        self.addCleanup(path.unlink)
+
+        line_hash = compute_line_hash(line)
+        baseline = [
+            {
+                "path": path.name,
+                "rule": "secrets violation: private key detected",
+                "line_hash": line_hash,
+            }
+        ]
+        errors = scan_file(path, baseline=baseline)
+        self.assertIn("secrets violation: private key detected", errors)
+
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".py") as f:
+            key_line = 'DUMMY_KEY = "-----BEGIN RSA PRIVATE KEY-----"\n'
+            f.write(key_line)
+            key_path = Path(f.name)
+        self.addCleanup(key_path.unlink)
+
+        key_baseline = [
+            {
+                "path": key_path.name,
+                "rule": "secrets violation: private key detected",
+                "line_hash": compute_line_hash(key_line),
+            }
+        ]
+        self.assertEqual(scan_file(key_path, baseline=key_baseline), [])
+
     def test_baseline_new_finding(self):
         with tempfile.NamedTemporaryFile("w", delete=False, suffix=".py") as f:
             line = 'DUMMY_KEY = "-----BEGIN RSA PRIVATE KEY-----"\n'

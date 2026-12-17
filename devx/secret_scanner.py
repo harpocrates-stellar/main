@@ -68,7 +68,10 @@ def rule_matches(entry_rule: str, finding_rule: str) -> bool:
     if entry_rule in private_key_aliases and finding_rule in private_key_aliases:
         return True
     if entry_rule == "secrets violation: private key detected":
-        return True
+        # Legacy baseline rule was recorded for the generic secret error message,
+        # but it only ever corresponded to private-key findings; do not let it
+        # suppress unrelated finding types such as stellar_secret_key.
+        return finding_rule in private_key_aliases
     return False
 
 
