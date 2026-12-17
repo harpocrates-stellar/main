@@ -193,12 +193,12 @@ describe('shortHash', () => {
 
 describe('fieldSecret', () => {
   it('returns a decimal string', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(result).toMatch(/^\d+$/)
   })
 
   it('returns a non-zero value', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(BigInt(result)).toBeGreaterThan(0n)
   })
 
@@ -212,8 +212,8 @@ describe('fieldSecret', () => {
 
   it('produces different values for different seeds', async () => {
     const [a, b] = await Promise.all([
-      fieldSecret('credential', 'seed-a'),
-      fieldSecret('credential', 'seed-b'),
+      fieldSecret('credential', 'StrongSeedA42!'),
+      fieldSecret('credential', 'StrongSeedB42!'),
     ])
     expect(a).not.toBe(b)
   })
@@ -239,11 +239,25 @@ describe('fieldSecret', () => {
       ['nullifier', 'my-secret'],
       ['credential', 'same-seed'],
       ['nullifier', 'determinism-test'],
-      ['credential', ''],
+      ['credential', 'StrongSeed42!'],
       ['nullifier', 'ünïcödé seed'],
     ]
     for (const [label, seed] of vectors) {
       expect(await fieldSecret(label, seed)).toBe(reference(label, seed))
+    }
+  })
+
+  it('rejects a weak seed before hashing and accepts the estimator threshold', async () => {
+    const digest = vi.spyOn(crypto.subtle, 'digest')
+    try {
+      await expect(fieldSecret('credential', 'short')).rejects.toMatchObject({
+        name: 'WeakSeedError',
+      })
+      expect(digest).not.toHaveBeenCalled()
+
+      await expect(fieldSecret('credential', 'seed-0')).resolves.toMatch(/^\d+$/)
+    } finally {
+      digest.mockRestore()
     }
   })
 })
