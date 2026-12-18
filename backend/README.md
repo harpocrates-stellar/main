@@ -29,10 +29,32 @@ Stellar.
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.
 
+## Receipt Signing-Key History
+
+`GET /api/receipts/signing-keys` returns the public receipt signing-key history
+as a bounded, read-only list. Each entry carries the public key, its
+`valid_from` and `valid_until` validity interval, and a key identifier. The
+endpoint never exposes or loads private signing material; signing remains
+owned by the frontend.
+
 
 ## Configuration
 
-This section documents all environment variables that can be used to configure the Harpocrates backend service.
+This section documents common environment variables used to configure the
+Harpocrates backend service. The committed example also includes optional
+runtime settings outside this table; the validator below keeps its keys
+aligned with backend code.
+
+Check the committed backend and frontend environment examples against the
+variables consumed by their runtime source with:
+
+```bash
+python devx/validate_example_env.py
+```
+
+The checker reads only the two `.env.example` files and application source. It
+does not open local `.env` files or read process environment variables, and
+reports key names only.
 
 | Variable Name | Type | Default | Bounds | Purpose | Secret? | Required in Production? |
 |---------------|------|---------|--------|---------|---------|-------------------------|
@@ -102,9 +124,85 @@ This section documents all environment variables that can be used to configure t
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |
 | TRUSTED_PROXIES | list of strings |  |  | Comma-separated list of trusted proxy CIDR ranges for IP address resolution | no | no |
 | UPLOAD_CHUNK_BYTES | string |  |  | Size of upload chunks in bytes (clamped between 4096 and 1048576) | no | no |
+| UPLOAD_SESSION_TTL_SECONDS | integer | 3600 | must be non-negative (0 disables expiry) | Time-to-live for upload sessions in seconds | no | no |
 | VERIFIER_CACHE_MAX_SIZE | integer | 10000 | must be positive | Maximum number of entries in the verifier proof cache | no | no |
 | VERIFIER_CACHE_NEGATIVE_TTL_SECONDS | float | 300.0 | must be positive | Time-to-live for negative verifier cache entries (seconds) | no | no |
 | VERIFIER_CACHE_POSITIVE_TTL_SECONDS | float | 86400.0 | must be positive | Time-to-live for positive verifier cache entries (seconds) | no | no |
+| WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT | integer | 2 | must be positive | Maximum concurrent expensive video jobs (`embed`, `extract`) leased per tenant | no | no |
+| WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT | integer | 10 | must be positive | Maximum queued (pending) expensive video jobs (`embed`, `extract`) per tenant | no | no |
+
+## Chain Indexer Backpressure
+
+The Soroban chain indexer requests 50 events per poll by default and clamps
+each requested page to a maximum of 100 events. It processes one page
+synchronously before polling again, so slow database writes pause event
+admission rather than accumulating an unbounded in-memory queue.
+
+An RPC response larger than the requested page is rejected before any events
+are written or the cursor is advanced. Database failures likewise leave the
+cursor at the last fully processed page; the worker backs off and retries from
+that cursor. Replayed projections are idempotent on `(tx_hash, event_index)`,
+so rows committed before a failed page retry are treated as duplicates. No
+additional configuration or database migration is required.
+
+## Upload Admission Decision Schema
+
+Admission-controlled upload routes return a stable decision payload when they
+reject work. The legacy top-level `reason` (`identity_limit`, `queue_full`, or
+`timeout`) is retained for existing callers; new callers should use
+`error.admission`.
+
+| Stable code | Stable reason | HTTP | Meaning |
+| --- | --- | --- | --- |
+| `ADMISSION_IDENTITY_QUOTA` | `identity_quota` | 429 | The caller has reached its configured concurrent-upload quota. |
+| `ADMISSION_QUEUE_SATURATION` | `queue_saturation` | 503 | The bounded admission queue is full. |
+| `ADMISSION_PROCESSING_CAPACITY` | `processing_capacity` | 503 | A processing slot did not become available before the admission timeout. |
+
+Rejections use the standard error envelope plus an `admission` object:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "ADMISSION_QUEUE_SATURATION",
+    "message": "upload admission queue is full",
+    "request_id": "a1b2c3d4-...",
+    "admission": {
+      "code": "ADMISSION_QUEUE_SATURATION",
+      "reason": "queue_saturation",
+      "message": "upload admission queue is full",
+      "retryAfterSeconds": 10,
+      "retryable": true
+    }
+  },
+  "reason": "queue_full",
+  "admissionReason": "queue_saturation",
+  "retryAfterSeconds": 10
+}
+```
+
+`retryAfterSeconds` is bounded to 1–60 seconds and always matches the
+`Retry-After` response header. Messages never include client identity, queue
+depth, concurrency counters, or other callers' state. No new environment
+variables are required.
+
+## Upload Session Cancellation
+
+Upload sessions created by `POST /api/stego/upload-session` can be cancelled with
+`POST /api/stego/upload-session/<session_id>/cancel`. The endpoint uses the same
+session token / `X-Upload-Owner` authentication and rate limit as the other
+upload-session endpoints. Cancellation is accepted while the session is open,
+receiving chunks, or committing; a session that is already cancelled or finished
+returns `409 UPLOAD_NOT_CANCELLABLE` (or `404` once its files are gone).
+
+Admission tickets held by in-flight chunk or commit requests move to the
+`cancelling` state; each is released exactly once when its request returns.
+Cancellation removes the session's encrypted chunks only after all active
+writers stop, so a concurrent chunk never loses bytes mid-write. Further chunk
+or commit work on the cancelled session returns `409 UPLOAD_CANCELLED`.
+
+No additional environment variables are required; cancellation reuses the
+existing admission and upload settings.
 
 ## Upload and Verification Load Test
 
@@ -127,6 +225,42 @@ No protocol, API schema, or database migration is introduced. Rollback is
 limited to removing the workload, its focused coverage, and this documentation;
 use normal test-data retention procedures for any synthetic events already
 created.
+
+## Worker Stale Heartbeat Handling
+
+Background workers extend active job leases via `heartbeat_job` and check for
+stale heartbeats via `get_job_heartbeat_state` and `reclaim_stale_jobs`.
+
+- Environment override: `WORKER_HEARTBEAT_STALE_SECONDS` (default: `300`, must
+  be positive).
+- When a `running` job's heartbeat age reaches or exceeds the stale threshold,
+  it is re-queued to `pending` with a retryable `processing_state` reason
+  (`stale_worker_heartbeat`, `retryable: true`, `category: "processing_state"`,
+  `cryptographic_failure: false`).
+- Stale heartbeats are reported independently of proof validity: unverified or
+  incomplete worker output is never classified as a cryptographic failure, and
+  private job payloads are never included in reclaimed-job summaries or logs.
+
+## Per-Tenant Fair Scheduling for Expensive Video Jobs
+
+Expensive video jobs (`embed`, `extract`) are bounded and fairly scheduled per
+tenant in `backend/db.py` and `backend/worker.py`:
+
+- **Per-tenant queue bound**: `enqueue_job` enforces
+  `WORKER_MAX_QUEUED_VIDEO_JOBS_PER_TENANT` (default: `10`, must be positive)
+  for pending `embed`/`extract` jobs per `tenant_id`, raising
+  `TenantQueueLimitExceededError` when exceeded without affecting other tenants
+  or non-video jobs (`verify_tx`, `silent_witness`).
+- **Per-tenant concurrency bound & fair leasing**: `lease_job` enforces
+  `WORKER_MAX_CONCURRENT_VIDEO_JOBS_PER_TENANT` (default: `2`, must be
+  positive) for running `embed`/`extract` jobs per tenant and schedules
+  eligible tenants fairly (fewest running video jobs first, then
+  least-recently-leased tenant, then FIFO within a tenant).
+- **Independent deadlines & admission controls**: Each job preserves its own
+  optional `deadline_at` / `deadline_seconds` independently of other tenants'
+  delays and existing HTTP `AdmissionController` limits. Expired pending jobs
+  are failed on lease without consuming a tenant concurrency slot, and running
+  jobs that exceed their independent deadline are failed by the worker loop.
 
 ## Noir Developer Worker
 
@@ -188,19 +322,35 @@ new numbered migration instead.
 python manage.py migrate                    # apply pending migrations
 python manage.py migrate --check            # verify checksums, list pending; applies nothing
 python manage.py drift                      # compare live schema with the expected schema
-python manage.py retention --dry-run        # count expired, non-held proof events
-python manage.py retention --run            # purge them (batch: HARPOCRATES_RETENTION_BATCH_SIZE)
-python manage.py retention --run --batch-size 500
+python manage.py retention --dry-run        # preview expired proof events and upload sessions
+python manage.py retention --run            # purge expired proof events and upload sessions
+python manage.py retention --run --batch-size 500 --session-limit 1000
 python manage.py reconcile --limit 25       # reconcile pending registration txs (max 50)
+python manage.py projection-reconcile --start-ledger 1000 --end-ledger 1100 --contract-id C... --limit 1000
 python manage.py --json drift               # machine-readable JSON output
 ```
+
+`projection-reconcile` is read-only. It compares recognized lifecycle events
+in the inclusive ledger range with `proof_events` rows keyed by
+`(tx_hash, event_index)`, reporting absent projections separately from rows
+whose projected fields conflict with chain data. The range is limited to
+10,000 ledgers and the event limit defaults to 1,000 (maximum 10,000); an
+exceeded event limit returns an incomplete report rather than a clean result.
+Exit code `1` indicates a discrepancy or incomplete range. The command needs
+`DATABASE_URL` and `--contract-id`; the RPC endpoint can be selected with
+`--rpc-url`, `SOROBAN_RPC_URL`, or `STELLAR_RPC_URL`.
+
+`retention --dry-run` and `retention --run` evaluate both database proof events and disk-backed streaming upload sessions:
+- `--session-limit` bounds upload session directory scanning (default: 500).
+- The upload session preview is read-only and reports `expired`, `reclaimable_bytes`, `active_skipped`, and per-session `session_id`, `age_seconds`, `chunk_count`, `reclaimable_bytes` (never owners or tokens).
+- Sessions with an in-flight chunk or commit writer are skipped, whether the writer runs in this process or another one (writer marker files).
 
 Exit codes:
 
 | Code | Meaning |
 |------|---------|
 | `0` | Success; no problems found |
-| `1` | Schema drift detected or migration checksum mismatch |
+| `1` | Schema drift, migration checksum mismatch, projection discrepancy, or incomplete projection range |
 | `2` | Invalid command-line usage |
 | `3` | `DATABASE_URL` is not configured |
 | `4` | Unexpected error (e.g. database unreachable); only the error type is printed |
@@ -208,6 +358,24 @@ Exit codes:
 Output never includes connection strings or secrets: every line is scrubbed of
 the `DATABASE_URL` value, URL credentials, and `password=`/`token=`-style
 values, and unexpected exceptions are reported by type name only.
+
+## Index Rebuild Dry-Run
+
+The chain indexer can reconstruct a temporary projection from synthetic events
+and report differences against the live index without replacing it. The dry-run
+is read-only with respect to the live index: it writes only to a temporary
+state directory that is removed after the run.
+
+Each projection carries a deterministic fingerprint: a SHA-256 digest over a
+canonical, sorted encoding of the projected records. Identical event inputs
+always yield identical fingerprints, so the live and rebuilt projections can be
+compared by digest alone. Differences are reported per record key with the
+fingerprint of each side; no raw evidence, media, or secrets are included in
+the report.
+
+Rollback: the dry-run stores no new durable evidence and changes no schema.
+Removing the dry-run entry point and its focused coverage restores the previous
+behaviour. Temporary state directories are deleted automatically.
 
 ## Privacy-Safe Service Metrics
 
@@ -217,6 +385,7 @@ values, and unexpected exceptions are reported by type name only.
 
 - Metric labels strictly record generic HTTP attributes: HTTP `method`, parameterized route rule `endpoint` (e.g., `/api/proofs/by-video/<video_hash>`), and HTTP `status`.
 - Filenames, video hashes, metadata hashes, wallet addresses, proof payload data, and secret seeds are strictly excluded.
+- Analytics telemetry dimensions are strictly validated against an allowed vocabulary (`ALLOWED_DIMENSION_VOCABULARY`) prior to aggregation; raw filenames and cryptographic hashes are rejected from becoming metric labels.
 - Upload sizes are recorded in bounded histogram buckets.
 
 ### Endpoint Protection
@@ -297,6 +466,12 @@ METRICS_TOKEN=secret-scraping-token
 METRICS_PATH=/metrics
 NOIR_WORKER_ENABLED=true
 NOIR_PROOF_TIMEOUT_SECONDS=180
+HARPOCRATES_RELEASE_ID=harpocrates-1.0.0
+HARPOCRATES_RELEASE_NETWORK=testnet
+STELLAR_NETWORK_PASSPHRASE=
+HARPOCRATES_REGISTRATION_RECONCILE_DIR=/tmp/harpocrates-registration-reconcile
+HARPOCRATES_STORAGE_DIR=/tmp/harpocrates_jobs
+MASTER_ENCRYPTION_KEY=
 DATABASE_URL=postgresql://...
 VERIFIER_CACHE_MAX_SIZE=10000
 VERIFIER_CACHE_POSITIVE_TTL_SECONDS=86400.0
@@ -342,12 +517,241 @@ changes: it orphans every previously cached entry instead of silently reusing
 results derived under a different scheme. Keys are digests only — proof
 material is never stored in plaintext or logged.
 
+## Analytics Redaction Policy Comparison
+
+`analytics/redaction_policy_diff.py` compares two analytics redaction policy
+revisions against synthetic analytics records and reports newly removed
+(redacted or dropped), newly exposed, and marker-changed field paths without
+embedding raw sensitive values in output reports.
+
+```bash
+cd backend
+python -m analytics.redaction_policy_diff \
+  --before policy_v1.json \
+  --after policy_v2.json \
+  --format text \
+  --fail-on-exposed
+```
+
+- Pass `--records <path>` to supply a JSON array of synthetic records, or omit
+  it to use the built-in synthetic fixtures (`build_synthetic_analytics_records`).
+- Keep actual production analytics and real user identifiers out of committed
+  fixtures; use RFC 2606 (`.invalid`) domains and RFC 5737 test addresses.
+- `--fail-on-exposed` exits with code `2` whenever any field becomes newly
+  exposed in the candidate policy revision.
+
+## Registration Reconciliation Checkpoint
+
+`registration_reconcile.py` persists a single checkpoint containing the last
+trusted Stellar ledger, the network name/passphrase identity, and a fingerprint
+of the deployment configuration (`HARPOCRATES_RELEASE_ID`,
+`HARPOCRATES_RELEASE_NETWORK`, and the passphrase). The file is written atomically
+under `HARPOCRATES_REGISTRATION_RECONCILE_DIR` with owner-only permissions.
+
+`CheckpointStore.record()` is idempotent for the same ledger and rejects lower
+ledgers. `load()`, `save()`, and `reconcile_registration()` refuse a checkpoint
+whose network or deployment fingerprint differs from the current configuration,
+so a stale or cross-network state file cannot advance confirmed registration
+state. The passphrase defaults to the known value for the configured release
+network; set `STELLAR_NETWORK_PASSPHRASE` explicitly for local or forked
+networks.
+
+```python
+from registration_reconcile import CheckpointStore, DeploymentIdentity
+
+deployment = DeploymentIdentity.from_config()
+store = CheckpointStore(deployment=deployment)
+checkpoint = store.record(1_250)
+```
+
+## Encrypted Evidence Export Manifest
+
+`evidence_storage.export_evidence_manifest(authorized_tenants, ...)` produces a
+read-only, canonical JSON manifest of encrypted evidence blobs referenced by the
+authorized tenants:
+
+- **Included fields**: `manifest_version`, `read_only` (`true`), `generated_at`
+  (UTC ISO-8601), `authorized_tenants`, `entry_count`, deterministic `entries`
+  (`blob_digest`, `envelope_version`, `size_bytes`, and `authorized_references`
+  with `tenant_id` and `ref_count`), and a SHA-256 `manifest_digest` over the
+  canonical JSON payload.
+- **Excluded fields**: Unwrapped data encryption keys (DEKs), wrapped DEKs
+  (`encrypted_dek`), local storage paths (`storage_path`), and any sensitive
+  media metadata are never selected from the database or included in the
+  manifest.
+- **Fail-closed guarantees**: Empty or invalid `authorized_tenants`, malformed
+  digests, invalid envelope versions, naive timestamps, and conflicting blob
+  metadata raise `ValueError`. Unreferenced blobs (`ref_count <= 0`) and
+  unauthorized tenant references are excluded, and no database writes or key
+  unwrapping occur.
+
+## Offline Upload Integrity Report
+
+`streaming_upload.py` provides offline integrity inspection for failed upload
+sessions without exposing uploaded media bytes, filesystem paths, or private
+filenames:
+
+- `inspect_failed_upload_session(session_dir, ...)` scans only `chunk-<N>`
+  files in bounded chunks, computing SHA-256 digests and byte counts for each
+  chunk and for the assembled stream.
+- `build_upload_integrity_report(...)` constructs a report directly from
+  session metrics (for example, when admission control rejects a session before
+  any chunks are written).
+- `write_upload_integrity_report(report, destination)` persists the report as
+  canonical JSON.
+
+Each `UploadIntegrityReport` records `expected_bytes`, `observed_bytes`,
+`byte_count_status` (`matched`, `underflow`, `overflow`, `unknown`),
+`expected_digest`, `observed_digest`, `digest_status` (`matched`, `mismatch`,
+`unverified`, `unavailable`), `missing_chunk_indices`, and per-chunk numeric
+summaries. Path-like `session_id` values are rejected (recorded as `null`),
+and non-`chunk-<N>` files in the session directory are ignored.
+
+## Encryption Envelope Versions
+
+`evidence_storage.py` records an explicit `envelope_version` column on `blobs`
+(default `fernet-v1`, added in migration 13):
+
+- `classify_envelope_version()` distinguishes supported versions (`fernet-v1`),
+  known legacy envelopes (`None` for pre-versioning rows, `legacy-v0`,
+  `fernet-v0`), and unsupported formats (any unrecognized, empty, or non-string
+  identifier).
+- `record_blob()` validates and stores `envelope_version`, rejecting known
+  legacy or unsupported values on write.
+- `decrypt_blob_ciphertext()` dispatches strictly on the recorded
+  `envelope_version` and never guesses a decryption algorithm from malformed
+  ciphertext. Known legacy versions raise `LegacyEnvelopeVersionError`, while
+  unsupported formats fail closed with `UnsupportedEnvelopeVersionError`.
+  Pre-versioning rows with `envelope_version IS NULL` remain compatible with
+  Fernet.
+
+## Verified Indexer Checkpoint Manifest
+
+The Soroban event indexer (`chain_indexer.py`) binds each persisted checkpoint
+to a canonical, SHA-256-verified manifest (`IndexerCheckpointManifest`) that
+records:
+
+- `manifest_version` (`1`)
+- `indexer_id` (default `soroban_events`)
+- `network` (canonical Stellar network, e.g. `testnet`, `mainnet`, `futurenet`, `standalone`)
+- `contract_id` (registry contract ID)
+- `schema_version` (projection schema version, default `"1"`)
+- `cursor` (Soroban RPC paging cursor)
+- `observed_ledger` (non-negative observed ledger sequence)
+- `manifest_hash` (domain-separated SHA-256 digest of the canonical JSON payload)
+
+On resume, `poll_indexer_once()` verifies the manifest digest and checks
+compatibility against the active `network`, `contract_id`, `schema_version`,
+and `observed_ledger` monotonicity before fetching events or mutating
+`proof_events`. Any tampered manifest, target mismatch, or ledger regression
+fails closed with `CheckpointVerificationError` or `IncompatibleCheckpointError`
+without mutating the trusted projection.
+
+Optional environment variables:
+
+- `STELLAR_NETWORK` / `HARPOCRATES_NETWORK`: Explicit network name bound to the checkpoint (inferred from `SOROBAN_RPC_URL` if unset).
+- `INDEXER_SCHEMA_VERSION`: Projection schema version bound to the checkpoint (default `"1"`).
+- `INDEXER_CHECKPOINT_MANIFEST_PATH`: Optional file path for atomic on-disk checkpoint manifest persistence.
+
+## Proof Identifier Normalization
+
+`tx_verification.normalize_proof_id` and `chain_indexer` validate and normalize
+on-chain proof identifiers before inserting them into read views:
+
+- **Exact Decimal IDs**: Non-negative integers and digit strings (including large 64-bit, 128-bit, and 256-bit values exceeding standard IEEE-754 precision) are preserved as exact decimal strings across JSON and database boundaries without floating-point precision loss.
+- **Hexadecimal Identifiers**: Standard 32-byte hex strings (with or without `0x`/`0X` prefix) and raw 32-byte values are normalized to 64 lowercase hexadecimal characters.
+- **Fail-Closed Unsafe Coercion Rejection**: Floating-point numbers, fractional notation (e.g. `123.45`, `1.0`), exponent/scientific notation (e.g. `1e10`, `1.5e3`), booleans (`True`/`False`), negative values, and malformed strings are strictly rejected with `ValueError`. In the chain indexer event loop, events with malformed or coerced proof IDs are rejected fail-closed and tracked under the skipped/unknown topic metrics without corrupting the read view.
+
+## Storage Quota Exhaustion vs. Evidence Corruption
+
+`storage.py`, `evidence_storage.py`, and `errors.py` separate operational disk
+capacity limits from cryptographic or digest corruption using stable machine
+reason codes:
+
+- `STORAGE_QUOTA_EXHAUSTED` (`retryable: true`, `quarantined: false`): Returned
+  when `ENOSPC`, `EDQUOT`, Windows disk-full errors, `HARPOCRATES_STORAGE_QUOTA_BYTES`,
+  or `HARPOCRATES_STORAGE_MIN_FREE_BYTES` prevent writing or staging bytes.
+  Existing valid evidence is **never** quarantined or overwritten on capacity
+  exhaustion and succeeds once free space is restored.
+- `EVIDENCE_CORRUPTED` (`retryable: false`, `quarantined: true`): Returned only
+  when Fernet AEAD authentication (`InvalidToken`) or canonical SHA-256 digest
+  verification fails.
+- `STORAGE_IO_UNAVAILABLE` (`retryable: true`, `quarantined: false`): Returned
+  for transient non-quota filesystem I/O errors without quarantining valid blobs.
+
+## Resumable Evidence Integrity Verification
+
+`evidence_storage.py` provides bounded, resumable integrity verification across
+stored encrypted evidence blobs (`verify_evidence_batch()` and
+`verify_evidence_resumable()`):
+
+- Blobs are scanned in deterministic `content_hash` order in bounded batches
+  (`DEFAULT_VERIFY_BATCH_SIZE=50`, clamped to `MAX_VERIFY_BATCH_SIZE=500`).
+- Each blob's metadata (`content_hash`, `size_bytes`, `storage_path`) and
+  Fernet ciphertext are verified. Unverifiable legacy blobs (e.g. missing or
+  `legacy:`-prefixed DEK, unreadable legacy master key, non-SHA-256 legacy
+  hash, or missing `size_bytes`) are counted separately under
+  `unverifiable_legacy` rather than conflated with ciphertext/metadata
+  corruption (`failed`).
+- Resumable progress is written atomically to
+  `storage.get_integrity_progress_path()` under `HARPOCRATES_STORAGE_DIR`
+  (default `/tmp/harpocrates_jobs/evidence_integrity_progress.json`).
+- Persisted progress records only nonsecret metadata (`schema_version`,
+  `run_id`, `status`, `cursor`, `batch_size`, `batches_completed`, `totals`,
+  `failure_reasons`, `legacy_reasons`, `updated_at`) — never plaintext,
+  ciphertext, DEKs, master keys, or filesystem paths.
+
+## Encrypted Blob Collection
+
+`evidence_storage.py` never removes an encrypted blob file until the metadata
+transaction has committed. `collect_unreferenced_blob()` locks the blob row,
+checks for committed `tenant_blob_refs`, deletes the `blobs` row, commits, and
+only then unlinks the ciphertext. A failed reference check or metadata deletion
+leaves the file in place and raises `StorageMetadataRetryableError` after a
+bounded number of attempts.
+
+`record_tenant_ref()` takes the same blob-row lock before writing a reference,
+so concurrent collection cannot classify an in-flight reference as unreferenced.
+Both operations reuse the existing `DB_CONNECT_MAX_ATTEMPTS`,
+`DB_CONNECT_DEADLINE_SECONDS`, and `DB_CONNECT_RETRY_BASE_SECONDS` retry budget.
+At an HTTP boundary, map the error to the existing `DEPENDENCY_UNAVAILABLE`
+(503) envelope.
+
 ## Test
 
 ```powershell
-python -m unittest test_app.py test_stego.py
+python -m unittest test_app.py test_stego.py test_registration_reconcile.py test_evidence_storage.py
 ```
 
 The service uses temporary files while processing and does not persist uploaded
 source videos.
 
+## Evidence Retention Previews
+
+`evidence_storage.preview_tenant_retention(tenant_id, *, now=None, ttl_seconds=None)` returns a read-only retention preview scoped strictly to the authenticated `tenant_id`:
+
+- Reports aggregate counts (`blob_count`, `total_ref_count`, `total_size_bytes`, `eligible_for_deletion_count`, `retained_count`, `shared_blob_count`), age summaries (`oldest_age_seconds`, `newest_age_seconds`, `average_age_seconds`), and per-blob deletion eligibility (`deletion_eligible`, `deletion_ineligible_reason`).
+- Blobs still referenced by another tenant are marked ineligible (`shared_with_other_tenants`), and blobs younger than `ttl_seconds` (when provided) are marked ineligible (`within_retention_window`).
+- Privacy: other tenants' content hashes, tenant identifiers, encrypted DEKs, and all filesystem `storage_path` values are never queried or returned.
+
+## Evidence Storage Consistency Report
+
+`evidence_storage.generate_consistency_report(storage_dir=None, *, now=None)` returns a read-only consistency report comparing `blobs` metadata, active `tenant_blob_refs` (`ref_count > 0`), and physical files under `storage_dir` (defaulting to `HARPOCRATES_STORAGE_DIR` / `storage.default_storage_dir` without creating or mutating directories):
+
+- Reports `consistent` (`bool`), aggregate `summary` counts, and itemized discrepancies: `missing_files`, `orphaned_blobs`, `orphaned_tenant_refs`, `orphaned_files`, and `size_mismatches`.
+- Strictly read-only: never modifies database rows, never deletes physical files, and never queries or returns `encrypted_dek`.
+
+## Registration Idempotency
+
+`POST /api/proofs/register` enforces idempotency at both the request layer (`idempotency.py`) and the persistence layer (`db.upsert_register_event`):
+
+- The canonical idempotency binding includes the HTTP method, path, query string, identity `tier` (`silent`, `source`, or `seal`), and raw request body.
+- When an explicit `Idempotency-Key` header is supplied, the key is bound to the canonical digest and identity tier. Replaying the same key with the same payload replays the stored response; reusing the key with a changed identity tier returns `409 Conflict` (`{"error": "idempotency key reused with conflicting payload", "conflict_field": "tier"}`) without invoking the handler or enqueueing another `verify_tx` registration job.
+
+## Evidence Retention Previews
+
+`evidence_storage.preview_tenant_retention(tenant_id, *, now=None, ttl_seconds=None)` returns a read-only retention preview scoped strictly to the authenticated `tenant_id`:
+
+- Reports aggregate counts (`blob_count`, `total_ref_count`, `total_size_bytes`, `eligible_for_deletion_count`, `retained_count`, `shared_blob_count`), age summaries (`oldest_age_seconds`, `newest_age_seconds`, `average_age_seconds`), and per-blob deletion eligibility (`deletion_eligible`, `deletion_ineligible_reason`).
+- Blobs still referenced by another tenant are marked ineligible (`shared_with_other_tenants`), and blobs younger than `ttl_seconds` (when provided) are marked ineligible (`within_retention_window`).
+- Privacy: other tenants' content hashes, tenant identifiers, encrypted DEKs, and all filesystem `storage_path` values are never queried or returned.

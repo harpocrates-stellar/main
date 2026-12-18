@@ -8,7 +8,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { StrKey } from '@stellar/stellar-sdk'
 import { asHex32 } from './hashing.js'
-import { createProofManifest, parseManifest, serializeManifest } from './manifest.js'
+import { createProofManifest, parseManifest, serializeManifest, MAX_MANIFEST_BYTES } from './manifest.js'
 import { validateMetadata, fileHash, canonicalMetadataHash, type HarpocratesMetadata } from './metadata.js'
 import {
   lookupByVideoHash,
@@ -31,12 +31,27 @@ import {
   serializeC2paExport,
   type C2paExport,
 } from './c2pa.js'
-import { verifyLineageTree, formatLineageTree } from './verify-lineage.js'
+import { verifyLineageTree, formatLineageTree, type LineageTreeResult } from './verify-lineage.js'
+import { parseOfflineBundle, verifyOfflineBundle, formatOfflineBundleReport } from './verify-bundle.js'
+import {
+  compareReceipts,
+  formatComparisonResult,
+  parseReceiptInput,
+  type ReceiptComparisonResult,
+} from './compare-receipt.js'
+import { runCompareTrustPolicy } from './compare-trust-policy.js'
 import { logStructured, redactSensitive } from './logging.js'
 import { createRequire } from 'node:module'
 import { parseCliArgs, CliUsageError, type ParsedArgs } from './args.js'
-import { handleRegister } from './register.js'
 import { DEFAULT_NETWORK_PASSPHRASE, resolveNetwork } from './network.js'
+import {
+  assertDistinctInputOutputPaths,
+  pathsResolveToSameFile,
+  SameInputOutputPathError,
+} from './path-guard.js'
+
+export { pathsResolveToSameFile }
+import { runCheckCompat } from './compat.js'
 
 function getCliVersion(): string {
   const require = createRequire(import.meta.url)
@@ -46,14 +61,24 @@ function getCliVersion(): string {
 
 // ── I/O helpers ───────────────────────────────────────────────────────────
 
-async function readText(path: string): Promise<string> {
+export async function readText(
+  source: string | NodeJS.ReadableStream,
+  limit: number = MAX_MANIFEST_BYTES,
+): Promise<string> {
   const chunks: Buffer[] = []
   let size = 0
-  const source = path === '-' ? process.stdin : createReadStream(path)
-  for await (const chunk of source) {
+  const stream: NodeJS.ReadableStream =
+    typeof source !== 'string'
+      ? source
+      : source === '-'
+        ? process.stdin
+        : createReadStream(source)
+  for await (const chunk of stream) {
     size += Buffer.byteLength(chunk)
-    if (size > 1024 * 1024) {
-      if (path !== '-') source.destroy()
+    if (size > limit) {
+      if (typeof (stream as unknown as { destroy?: () => void }).destroy === 'function') {
+        (stream as unknown as { destroy: () => void }).destroy()
+      }
       throw new Error('input exceeds 1 MiB limit')
     }
     chunks.push(Buffer.from(chunk))
@@ -81,6 +106,68 @@ function makeDebugLog(debug: boolean): (event: Record<string, unknown>) => void 
   }
 }
 
+export const EXIT_CODES = {
+  VALID: 0,
+  EXPIRED: 1,
+  REVOKED: 2,
+  USAGE_ERROR: 2,
+  NOT_FOUND: 3,
+  NETWORK_MISMATCH: 4,
+  CONTRACT_MISMATCH: 5,
+  INCOMPLETE: 6,
+  INVALID: 7,
+  ERROR: 8,
+  UNAVAILABLE: 9,
+} as const
+
+export const VERIFY_EXIT_CODES: Record<string, number> = {
+  valid: EXIT_CODES.VALID,
+  expired: EXIT_CODES.EXPIRED,
+  revoked: EXIT_CODES.REVOKED,
+  not_found: EXIT_CODES.NOT_FOUND,
+  network_mismatch: EXIT_CODES.NETWORK_MISMATCH,
+  contract_mismatch: EXIT_CODES.CONTRACT_MISMATCH,
+  pending: EXIT_CODES.INCOMPLETE,
+  failed: EXIT_CODES.INVALID,
+  error: EXIT_CODES.ERROR,
+}
+
+export function resolveLineageExitCode(result: LineageTreeResult): number {
+  if (result.success) return EXIT_CODES.VALID
+  if (result.revokedCount > 0) return EXIT_CODES.REVOKED
+  if (result.expiredCount > 0) return EXIT_CODES.EXPIRED
+  if (result.cycleDetected || result.disputedCount > 0) return EXIT_CODES.INVALID
+  if (result.missingCount > 0) return EXIT_CODES.NOT_FOUND
+  if (result.unavailableCount > 0) return EXIT_CODES.UNAVAILABLE
+  if (result.incompleteCount > 0) return EXIT_CODES.INCOMPLETE
+  return EXIT_CODES.ERROR
+}
+
+const BATCH_EXIT_PRECEDENCE: readonly number[] = [
+  EXIT_CODES.REVOKED,
+  EXIT_CODES.EXPIRED,
+  EXIT_CODES.INVALID,
+  EXIT_CODES.CONTRACT_MISMATCH,
+  EXIT_CODES.NETWORK_MISMATCH,
+  EXIT_CODES.NOT_FOUND,
+  EXIT_CODES.ERROR,
+  EXIT_CODES.UNAVAILABLE,
+  EXIT_CODES.INCOMPLETE,
+]
+
+/**
+ * Aggregate exit codes across a batch of verification checks.
+ * Never reports an empty or partially skipped batch as success (0).
+ */
+export function resolveBatchExitCode(codes: readonly number[]): number {
+  if (codes.length === 0) return EXIT_CODES.INCOMPLETE
+  for (const candidate of BATCH_EXIT_PRECEDENCE) {
+    if (codes.includes(candidate)) return candidate
+  }
+  const firstNonZero = codes.find((code) => code !== EXIT_CODES.VALID)
+  return firstNonZero ?? EXIT_CODES.VALID
+}
+
 function exit(code: number, message?: string): never {
   if (message) {
     process.stderr.write(`harpocrates: ${message}\n`)
@@ -106,18 +193,26 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
       return await handleVerify(flags, debugLog)
     case 'status':
       return await handleStatus(flags, debugLog)
+    case 'check-compat':
+      return await handleCheckCompat(flags, debugLog)
     case 'manifest':
       return await handleManifest(flags, debugLog)
     case 'hash':
       return await handleHash(flags)
     case 'verify-receipt':
       return await handleVerifyReceipt(flags, debugLog)
+    case 'compare-receipt':
+      return await handleCompareReceipt(flags, debugLog)
     case 'c2pa':
       return await handleC2pa(flags, debugLog)
     case 'verify-lineage':
       return await handleVerifyLineage(flags, debugLog)
-    case 'register':
-      return await handleRegister(flags, debugLog)
+    case 'verify-bundle':
+      return await handleVerifyBundle(flags, debugLog)
+    case 'version':
+      return printVersion()
+    case 'compare-trust-policy':
+      return await handleCompareTrustPolicy(flags, debugLog)
     case 'help':
       return printHelp()
     default:
@@ -183,8 +278,8 @@ async function handleVerify(flags: Record<string, string>, debugLog: (event: Rec
       const result = classifyVerification(manifest, txVerification, chainRecord)
       receipt = createReceipt(manifest, txVerification, chainRecord, result)
     } catch (err) {
-      if (err instanceof LookupTimeoutError) exit(8, 'verification dependency failed: RPC timeout')
-      exit(8, 'verification dependency failed')
+      if (err instanceof LookupTimeoutError) exit(EXIT_CODES.UNAVAILABLE, 'verification dependency unavailable: RPC timeout')
+      exit(EXIT_CODES.UNAVAILABLE, 'verification dependency unavailable')
     }
   }
 
@@ -194,18 +289,7 @@ async function handleVerify(flags: Record<string, string>, debugLog: (event: Rec
     printText(formatReceipt(receipt))
   }
 
-  const exitCodes: Record<string, number> = {
-    valid: 0,
-    expired: 1,
-    revoked: 2,
-    not_found: 3,
-    network_mismatch: 4,
-    contract_mismatch: 5,
-    pending: 6,
-    failed: 7,
-    error: 8,
-  }
-  exit(exitCodes[receipt.result] ?? 8)
+  exit(VERIFY_EXIT_CODES[receipt.result] ?? EXIT_CODES.ERROR)
 }
 
 function parseTimeout(raw: string | undefined): number {
@@ -225,6 +309,13 @@ async function handleManifest(flags: Record<string, string>, debugLog: (event: R
 
   if (!inputPath) {
     exit(2, '--input is required for manifest creation')
+  }
+
+  try {
+    await assertDistinctInputOutputPaths([{ flag: '--input', path: inputPath }], outputPath)
+  } catch (err) {
+    if (err instanceof SameInputOutputPathError) exit(2, err.message)
+    throw err
   }
 
   let metadata: HarpocratesMetadata
@@ -380,7 +471,86 @@ async function handleVerifyReceipt(flags: Record<string, string>, debugLog: (eve
     } else {
       printText(`❌ Invalid receipt: ${result.reason}`)
     }
-    exit(8)
+    exit(EXIT_CODES.INVALID)
+  }
+}
+
+async function handleCompareReceipt(
+  flags: Record<string, string>,
+  debugLog: (event: Record<string, unknown>) => void,
+): Promise<void> {
+  const basePath = flags.base || flags.b || flags['receipt-a'] || flags.receiptA
+  const targetPath = flags.target || flags.t || flags['receipt-b'] || flags.receiptB || flags.candidate
+  const outputFormat = flags.output || flags.o || 'text'
+
+  if (!basePath || !targetPath) {
+    exit(2, '--base and --target are required for receipt comparison')
+  }
+
+  if (basePath === '-' && targetPath === '-') {
+    exit(2, 'cannot read both receipts from stdin')
+  }
+
+  if (outputFormat !== 'text' && outputFormat !== 'json') {
+    exit(2, `invalid value "${outputFormat}" for --output; expected "text" or "json"`)
+  }
+
+  let baseRaw: string
+  try {
+    baseRaw = await readText(basePath)
+  } catch (err) {
+    debugLog({ event: 'compare-receipt.base-read-failed', error: String(err) })
+    exit(8, `failed to read base receipt: ${basePath}`)
+  }
+
+  let targetRaw: string
+  try {
+    targetRaw = await readText(targetPath)
+  } catch (err) {
+    debugLog({ event: 'compare-receipt.target-read-failed', error: String(err) })
+    exit(8, `failed to read target receipt: ${targetPath}`)
+  }
+
+  let baseParsed: unknown
+  try {
+    baseParsed = parseReceiptInput(baseRaw)
+  } catch (err) {
+    debugLog({ event: 'compare-receipt.base-parse-failed', error: String(err) })
+    exit(8, `invalid base receipt: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  let targetParsed: unknown
+  try {
+    targetParsed = parseReceiptInput(targetRaw)
+  } catch (err) {
+    debugLog({ event: 'compare-receipt.target-parse-failed', error: String(err) })
+    exit(8, `invalid target receipt: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  debugLog({
+    event: 'compare-receipt.comparing',
+    base: typeof baseParsed === 'object' && baseParsed !== null ? redactSensitive(baseParsed as Record<string, unknown>) : baseParsed,
+    target: typeof targetParsed === 'object' && targetParsed !== null ? redactSensitive(targetParsed as Record<string, unknown>) : targetParsed,
+  })
+
+  let result: ReceiptComparisonResult
+  try {
+    result = compareReceipts(baseParsed, targetParsed)
+  } catch (err) {
+    debugLog({ event: 'compare-receipt.diff-failed', error: String(err) })
+    exit(8, `comparison failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+
+  if (outputFormat === 'json') {
+    printJson(result)
+  } else {
+    printText(formatComparisonResult(result))
+  }
+
+  if (result.match) {
+    process.exit(0)
+  } else {
+    process.exit(1)
   }
 }
 
@@ -392,6 +562,19 @@ async function handleC2pa(flags: Record<string, string>, debugLog: (event: Recor
 
   if (!inputPath) {
     exit(2, '--manifest is required for c2pa export')
+  }
+
+  try {
+    await assertDistinctInputOutputPaths(
+      [
+        { flag: '--manifest', path: inputPath },
+        { flag: '--receipt', path: receiptPath },
+      ],
+      outputPath,
+    )
+  } catch (err) {
+    if (err instanceof SameInputOutputPathError) exit(2, err.message)
+    throw err
   }
 
   let manifest: ReturnType<typeof parseManifest>
@@ -490,13 +673,17 @@ async function handleVerifyLineage(
   }
 
   if (!result.success) {
-    if (result.revokedCount > 0) exit(2, 'an ancestor is revoked')
-    if (result.expiredCount > 0) exit(1, 'an ancestor is expired')
-    if (result.missingCount > 0) exit(3, 'an ancestor is missing')
-    exit(8, result.failureReason ?? 'lineage verification failed')
+    const code = resolveLineageExitCode(result)
+    if (code === EXIT_CODES.REVOKED) exit(code, 'an ancestor is revoked')
+    if (code === EXIT_CODES.EXPIRED) exit(code, 'an ancestor is expired')
+    if (code === EXIT_CODES.INVALID) exit(code, result.failureReason ?? 'lineage verification invalid')
+    if (code === EXIT_CODES.NOT_FOUND) exit(code, 'an ancestor is missing')
+    if (code === EXIT_CODES.UNAVAILABLE) exit(code, result.failureReason ?? 'lineage verification unavailable')
+    if (code === EXIT_CODES.INCOMPLETE) exit(code, result.failureReason ?? 'lineage verification incomplete')
+    exit(code, result.failureReason ?? 'lineage verification failed')
   }
 
-  exit(0)
+  exit(EXIT_CODES.VALID)
 }
 
 export const STATUS_EXIT_CODES: Record<ProofLifecycleStatus, number> = {
@@ -504,6 +691,46 @@ export const STATUS_EXIT_CODES: Record<ProofLifecycleStatus, number> = {
   expired: 1,
   revoked: 2,
   unknown: 3,
+}
+
+async function handleVerifyBundle(
+  flags: Record<string, string>,
+  debugLog: (event: Record<string, unknown>) => void,
+): Promise<void> {
+  const bundlePath = flags.bundle || flags.b
+  if (!bundlePath) exit(2, '--bundle is required')
+
+  let bundle: ReturnType<typeof parseOfflineBundle>
+  try {
+    const raw = await readText(bundlePath)
+    bundle = parseOfflineBundle(raw)
+  } catch (err) {
+    exit(8, err instanceof Error ? err.message : 'invalid or unreadable bundle')
+  }
+
+  debugLog({ event: 'verify-bundle.input', bundle: redactSensitive(bundle) })
+
+  const report = await verifyOfflineBundle(bundle)
+
+  if (flags.output === 'json' || flags.o === 'json') {
+    printJson(report)
+  } else {
+    printText(formatOfflineBundleReport(report))
+  }
+  exit(report.summary.allValid ? 0 : 8)
+}
+
+async function handleCompareTrustPolicy(
+  flags: Record<string, string>,
+  debugLog: (event: Record<string, unknown>) => void,
+): Promise<void> {
+  const code = await runCompareTrustPolicy(flags, {
+    readText,
+    writeStdout: (text) => process.stdout.write(text),
+    writeStderr: (text) => process.stderr.write(text),
+    debugLog,
+  })
+  exit(code)
 }
 
 export function formatProofStatus(info: {
@@ -566,7 +793,7 @@ export async function handleStatus(
       networkPassphrase: network,
     })
   } catch {
-    exit(8, 'status lookup dependency failed')
+    exit(EXIT_CODES.UNAVAILABLE, 'status lookup dependency unavailable')
   }
 
   const payload = {
@@ -585,6 +812,19 @@ export async function handleStatus(
   exit(STATUS_EXIT_CODES[status] ?? 8)
 }
 
+export async function handleCheckCompat(
+  flags: Record<string, string>,
+  debugLog: (event: Record<string, unknown>) => void = () => {},
+): Promise<void> {
+  const code = await runCheckCompat(flags, {
+    readText,
+    writeStdout: (text) => process.stdout.write(text),
+    writeStderr: (text) => process.stderr.write(text),
+    debugLog,
+  })
+  exit(code)
+}
+
 export function helpText(): string {
   const help = `
 Harpocrates CLI – headless verification and proof utilities
@@ -596,29 +836,19 @@ Usage:
 Commands:
   verify         Verify a proof against the Stellar network.
   status         Report the on-chain lifecycle status of a proof by proof ID.
+  check-compat   Compare bundle metadata against selected network and contract config.
   verify-lineage Verify a derivative's full lineage back to registered originals.
-  register       Register a source or seal proof using a local signing key.
   manifest       Create a proof manifest from metadata.
   hash           Compute the SHA-256 hash of a file.
   verify-receipt Verify an offline signed receipt.
+  verify-bundle  Verify receipts, manifests and a trust snapshot from a local
+                 bundle offline; online-only checks are reported as unavailable.
+  compare-receipt Compare two verification receipts and report canonical statement and trust differences.
+  compare-trust-policy  Evaluate two trust-policy files against identical bundle
+                 evidence and show which trust decisions changed between them.
   c2pa           Export C2PA authenticity assertions from a proof manifest.
   version        Print the CLI version.
   help           Show this help message.
-
-Register options:
-  --kind           Proof kind to register: "source" or "seal" (required).
-  --contract-id    Contract ID on Stellar (required).
-  --proof-id       Proof ID to register (required).
-  --video-hash     32-byte hex video hash (required).
-  --source-hash    32-byte hex source hash (required for source proofs).
-  --metadata-hash  32-byte hex metadata hash (required for seal proofs).
-  --rpc-url        Stellar RPC URL (default: testnet).
-  --network        Network passphrase (default: testnet).
-  --signer-file    Path to a file containing the signer secret key.
-  --dry-run        Simulate only; stop before submitting.
-  --output, -o     Output format: "text" (default) or "json".
-  The signer secret is read only from HARPOCRATES_SIGNER_SECRET or --signer-file,
-  never from a flag value, and is never logged.
 
 Status options:
   --contract-id     Contract ID on Stellar (required).
@@ -627,6 +857,13 @@ Status options:
   --source-address  Source address for simulation.
   --network         Network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
   --output, -o      Output format: "text" (default) or "json".
+
+Check-compat options:
+  --manifest, -m    Path to a proof manifest JSON file (use "-" for stdin; required).
+  --contract-id     Selected contract ID on Stellar to compare against (required).
+  --network         Selected network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
+  --output, -o      Output format: "text" (default) or "json".
+  Performs local metadata inspection only: no signing, no chain writes, and no RPC calls.
 
 Lineage verification options:
   --output-digest  32-byte hex digest of the derivative (required).
@@ -639,7 +876,7 @@ Lineage verification options:
 C2PA export options:
   --manifest       Path to a proof manifest JSON file (use "-" for stdin; required).
   --receipt        Optional verification receipt JSON; adds a verification assertion.
-  --output, -o     File path to write the exported assertions to.
+  --output, -o     File path to write the exported assertions to (must differ from input paths, including symlinks).
   --title          Optional human-readable title carried by the exported claim.
   Prerequisite: install deps and build first (cd cli && npm ci && npm run build).
   The output is deterministic, unsigned C2PA JSON. It never contains media,
@@ -652,6 +889,13 @@ Verify Receipt options:
   --network         Optional expected network: testnet, mainnet/public, futurenet, or a full passphrase.
   --proof-id        Optional expected proof ID.
   --output, -o      Output format: "text" (default) or "json".
+
+Compare receipt options:
+  --base, -b       Path to base verification receipt file (use "-" for stdin; required, or positional 1).
+  --target, -t     Path to target verification receipt file (use "-" for stdin; required, or positional 2).
+  --output, -o     Output format: "text" (default) or "json".
+  Accepts VerificationReceipt, SignedVerificationReceipt, or QR payload.
+  Exits 0 when identical, 1 when differences detected, 2 on usage error, 8 on read/parse error.
 
 Verify options:
   --contract-id     Contract ID on Stellar (required).
@@ -670,16 +914,32 @@ Manifest options:
   --contract-id     Contract ID on Stellar (required).
   --video-hash      32-byte hex video hash (required).
   --network         Network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
-  --output, -o      File path to write the manifest to.
+  --output, -o      File path to write the manifest to (must differ from --input, including symlinks).
   --format          Output format when printing to stdout: "json" (default) or "text".
 
 Hash options:
   --file, -f        Path to the file to hash (use "-" for stdin; required).
   --output, -o      Output format: "text" (default) or "json".
 
+Verify-bundle options:
+  --bundle, -b      Path to a local offline-verification bundle JSON (use "-"
+                    for stdin; required). The bundle holds a trust snapshot
+                    (verifier keys + network), manifests and signed receipts.
+  --output, -o      Output format: "text" (default) or "json".
+  Validates manifests and receipts offline; on-chain checks (proof status,
+  transaction confirmation, lineage) are reported as unavailable.
+
+Compare-trust-policy options:
+  --policy-a        Path to the first trust-policy JSON file (required).
+  --policy-b        Path to the second trust-policy JSON file (required).
+  --bundle, -b      Path to the saved verification bundle JSON (required).
+  --output, -o      Output format: "text" (default) or "json".
+  Evaluates both policies against the same bundle evidence without altering
+  either policy. Exit 0 means no decisions changed; exit 1 means at least
+  one receipt decision differs between the two policies.
+
 Environment variables:
   HARPOCRATES_SOURCE_ADDRESS   Source address for Stellar simulation.
-  HARPOCRATES_SIGNER_SECRET    Signer secret key for the register command.
   HARPOCRATES_DEBUG            Equivalent to --debug.
 
 Debugging:
@@ -690,17 +950,22 @@ Debugging:
 Exit codes:
   0   valid / registered
   1   expired
-  2   revoked
+  2   revoked / usage error
   3   not_found / missing / unknown
   4   network_mismatch
   5   contract_mismatch
-  6   pending
-  7   failed
-  8   error
-      (RPC timeouts during verification also exit with 8)
+  6   incomplete / pending (offline verification, skipped required checks, or bounded lineage)
+  7   invalid / failed (failed transaction, invalid receipt, disputed ancestor, or lineage cycle)
+  8   error (malformed input or internal error)
+  9   unavailable (RPC timeout, network, or verification dependency unavailable)
   For a full table of every exit code and which commands emit them, see the Exit codes section in cli/README.md.
 `
   return help.trim()
+}
+
+function printVersion(): void {
+  printText(getCliVersion())
+  process.exit(0)
 }
 
 function printHelp(): void {

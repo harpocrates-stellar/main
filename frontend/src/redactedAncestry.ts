@@ -49,16 +49,29 @@ let mainPromise: Promise<{ circuit: CompiledCircuit; rawBytes: number }> | null 
 async function loadArtifact(path: string): Promise<{ circuit: CompiledCircuit; rawBytes: number }> {
   const response = await fetch(path, { cache: 'no-store' })
   if (!response.ok) throw new CircuitInputError('circuit_load_failed')
-  return readBoundedCircuitArtifact<CompiledCircuit>(response, path)
+  const { value, rawBytes } = await readBoundedCircuitArtifact<CompiledCircuit>(response, path)
+  return { circuit: value, rawBytes }
 }
 
 function loadHelper() {
-  helperPromise ??= loadArtifact('/noir/redacted_ancestry_helper.json')
+  if (!helperPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry_helper.json')
+    helperPromise = promise
+    void promise.catch(() => {
+      if (helperPromise === promise) helperPromise = null
+    })
+  }
   return helperPromise
 }
 
 function loadMain() {
-  mainPromise ??= loadArtifact('/noir/redacted_ancestry.json')
+  if (!mainPromise) {
+    const promise = loadArtifact('/noir/redacted_ancestry.json')
+    mainPromise = promise
+    void promise.catch(() => {
+      if (mainPromise === promise) mainPromise = null
+    })
+  }
   return mainPromise
 }
 
