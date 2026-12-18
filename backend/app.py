@@ -1055,7 +1055,9 @@ def create_app() -> Flask:
             response.headers["X-Harpocrates-Source-Hash"] = source_hash
             response.headers["X-Harpocrates-Embedded-Hash"] = embedded_hash
             response.headers["X-Harpocrates-Metadata-Hash"] = metadata_hash
-            response.headers["X-Harpocrates-Db-Event"] = str(db_event)
+            _db_event_header = _format_db_event_header(db_event)
+            if _db_event_header:
+                response.headers["X-Harpocrates-Db-Event"] = _db_event_header
             if config.expose_metadata_header:
                 response.headers["X-Harpocrates-Metadata"] = base64.b64encode(
                     json.dumps(metadata, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -1356,7 +1358,9 @@ def create_app() -> Flask:
         response.headers["X-Harpocrates-Source-Hash"] = source_hash
         response.headers["X-Harpocrates-Embedded-Hash"] = embedded_hash
         response.headers["X-Harpocrates-Metadata-Hash"] = metadata_hash
-        response.headers["X-Harpocrates-Db-Event"] = str(db_event)
+        _db_event_header = _format_db_event_header(db_event)
+        if _db_event_header:
+            response.headers["X-Harpocrates-Db-Event"] = _db_event_header
         response.headers["X-Harpocrates-Retention-Class"] = retention_class
         if config.expose_metadata_header:
             response.headers["X-Harpocrates-Metadata"] = base64.b64encode(
@@ -2294,7 +2298,9 @@ def create_app() -> Flask:
         if result.get("metadata_hash"):
             response.headers["X-Harpocrates-Metadata-Hash"] = result["metadata_hash"]
         if result.get("db_event"):
-            response.headers["X-Harpocrates-Db-Event"] = str(result["db_event"])
+            _db_event_header = _format_db_event_header(result["db_event"])
+            if _db_event_header:
+                response.headers["X-Harpocrates-Db-Event"] = _db_event_header
             
         return response
 
@@ -3076,6 +3082,37 @@ def redact_metadata(value: object) -> dict | None:
     if not isinstance(value, dict):
         return None
     return redact_sensitive(value)
+
+
+def _format_db_event_header(db_event: object) -> str | None:
+    """Return a stable string for the ``X-Harpocrates-Db-Event`` response header.
+
+    The header carries only the numeric event id so that CORS-exposed clients
+    receive a machine-readable identifier rather than a Python dict repr.
+
+    Accepted forms:
+
+    * ``dict`` with an ``"id"`` key (the shape returned by
+      :func:`db.insert_proof_event` and stored in job results by workers) —
+      the ``id`` value is converted to a decimal string.
+    * ``int`` or any type whose ``str()`` representation is already a plain
+      integer string (legacy job result stores that wrote the id directly).
+
+    Returns ``None`` when the value is ``None``, falsy, or carries no
+    extractable id, so callers can guard with ``if _format_db_event_header(x)``.
+    """
+    if db_event is None:
+        return None
+    if isinstance(db_event, dict):
+        event_id = db_event.get("id")
+        if event_id is None:
+            return None
+        return str(int(event_id))
+    # int, or a legacy scalar already written as the id directly
+    try:
+        return str(int(db_event))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
 
 def video_tooling_ready() -> bool:

@@ -163,3 +163,23 @@ writing for a while. Until it returns, the job is marked as having an active
 writer and `sweep_job_files` keeps its files even past
 `HARPOCRATES_JOB_FILE_TTL_SECONDS`. When the process returns, the worker
 removes the partial output; the input follows the normal retention sweep.
+
+## Response headers on `GET /api/jobs/<id>/download`
+
+A completed `embed` job's download response includes the same evidence headers
+as the synchronous `/api/stego/embed` endpoint:
+
+| Header | Format | Description |
+| --- | --- | --- |
+| `X-Harpocrates-Source-Hash` | 64-char hex SHA-256 | Hash of the unmodified source file. |
+| `X-Harpocrates-Embedded-Hash` | 64-char hex SHA-256 | Hash of the output file with metadata embedded. |
+| `X-Harpocrates-Metadata-Hash` | 64-char hex SHA-256 | Canonical hash of the metadata envelope. |
+| `X-Harpocrates-Db-Event` | decimal integer string, e.g. `"42"` | Numeric id of the `proof_events` row recorded for this embed. Absent when no database is configured or the event carries no id. |
+
+### `X-Harpocrates-Db-Event` format
+
+The header value is always a plain decimal integer string (`"42"`, `"1001"`, …).
+It is never a Python dict repr. Cross-origin browser clients listed in
+`CORS_EXPOSE_HEADERS` can read it directly with `parseInt` or string comparison.
+The value matches the `id` returned by `db.insert_proof_event` and is identical
+across the synchronous embed response and the async job download response.
