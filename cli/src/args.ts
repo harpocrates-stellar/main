@@ -13,7 +13,7 @@ export type Command =
   | 'verify-bundle'
   | 'compare-trust-policy'
   | 'register'
-  | 'version' main
+  | 'version'
   | 'help'
 
 export interface ParsedArgs {
@@ -133,6 +133,11 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     'source-address': text,
     sourceAddress: text,
     network: text,
+    output: alias('o'),
+    debug: toggle,
+  },
+  'verify-bundle': {
+    bundle: alias('b'),
     output: alias('o'),
     debug: toggle,
   },
