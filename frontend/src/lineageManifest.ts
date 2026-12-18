@@ -28,8 +28,12 @@ export type TransformationManifestInput = {
 
 const SUPPORTED_OPERATIONS = new Set<LineageOperation>(['crop', 'transcode', 'blur', 'redact', 'compose'])
 
-/** Upper bound on lineage parents a single manifest may reference. */
-export const MAX_PARENT_PROOF_IDS = 32
+/**
+ * Lineage fan-out cap shared with the backend and CLI
+ * (MAX_LINEAGE_FANOUT in backend/lineage.py and cli/src/verify-lineage.ts):
+ * manifests above it are rejected there, so creation fails closed here.
+ */
+export const MAX_LINEAGE_FANOUT = 4
 
 /** A 32-byte value encoded as hex: exactly 64 hex characters. */
 const HEX_32_BYTES = /^[0-9a-fA-F]{64}$/
@@ -48,7 +52,7 @@ function normalizeDigest(field: string, value: string): string {
 }
 
 function normalizeParentProofIds(parentProofIds: string[]): string[] {
-  if (!Array.isArray(parentProofIds) || parentProofIds.length === 0 || parentProofIds.length > MAX_PARENT_PROOF_IDS) {
+  if (!Array.isArray(parentProofIds) || parentProofIds.length === 0 || parentProofIds.length > MAX_LINEAGE_FANOUT) {
     throw new Error('Invalid parentProofIds')
   }
   const normalized = parentProofIds.map((parentProofId) => normalizeDigest('parentProofIds', parentProofId))

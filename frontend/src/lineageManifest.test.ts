@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   createTransformationManifest,
-  MAX_PARENT_PROOF_IDS,
+  MAX_LINEAGE_FANOUT,
   serializeTransformationManifest,
   type TransformationManifestInput,
 } from './lineageManifest'
@@ -57,13 +57,15 @@ describe('createTransformationManifest', () => {
     expect(() => createTransformationManifest(validInput({
       parentProofIds: ['a'.repeat(64), 'A'.repeat(64)],
     }))).toThrow('Invalid parentProofIds')
-    const tooMany = Array.from({ length: MAX_PARENT_PROOF_IDS + 1 }, (_, index) =>
+    // Shared fan-out cap with backend/lineage.py and cli/src/verify-lineage.ts.
+    expect(MAX_LINEAGE_FANOUT).toBe(4)
+    const tooMany = Array.from({ length: MAX_LINEAGE_FANOUT + 1 }, (_, index) =>
       index.toString(16).padStart(64, '0'))
     expect(() => createTransformationManifest(validInput({ parentProofIds: tooMany })))
       .toThrow('Invalid parentProofIds')
-    const atBound = tooMany.slice(0, MAX_PARENT_PROOF_IDS)
+    const atBound = tooMany.slice(0, MAX_LINEAGE_FANOUT)
     expect(createTransformationManifest(validInput({ parentProofIds: atBound })).parentProofIds)
-      .toHaveLength(MAX_PARENT_PROOF_IDS)
+      .toHaveLength(MAX_LINEAGE_FANOUT)
   })
 
   it('rejects malformed parent ids and digests, naming only the field', () => {
