@@ -68,6 +68,8 @@ reports key names only.
 | ANALYTICS_MAX_EVENT_BYTES | string |  |  | Maximum size of an analytics event in bytes | no | no |
 | ANALYTICS_MAX_IMPORT_BYTES | string |  |  | Maximum decompressed size of a compressed analytics log import in bytes | no | no |
 | ANALYTICS_MAX_LOG_ENTRIES | string |  |  | Maximum number of log entries per analytics request | no | no |
+| ANALYTICS_MAX_NONCES_PER_SESSION | integer | 512 | must be positive | Maximum stored replay-protection nonces per session tag before evicting that session's oldest entries | no | no |
+| ANALYTICS_MAX_PENDING_NONCES | integer | 16384 | must be positive | Global maximum stored replay-protection nonces across all sessions (last-resort cap) | no | no |
 | ANALYTICS_PERSISTENCE_ENABLED | string |  |  | Enable or disable analytics persistence to durable storage | no | no |
 | ANALYTICS_ROLLOUT | string | RolloutPhase.SHADOW |  | Analytics rollout phase (off, shadow, canary, full) | no | no |
 | ANALYTICS_SAMPLING_RATE | string |  |  | Sampling rate for analytics (0.0 to 1.0) | no | no |
