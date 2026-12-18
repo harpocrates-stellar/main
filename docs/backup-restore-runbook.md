@@ -50,8 +50,9 @@ Backups are encrypted using **GPG AES256** with the following modes:
 ## Retention Policy
 
 - Default retention: **90 days**
-- Configurable via `--retention-days <N>` or `RETENTION_DAYS` environment variable
+- Configurable via `--retention-days <N>` or `RETENTION_DAYS` environment variable (must be a positive integer, e.g., `1`, `7`, `90`)
 - Old backups are automatically pruned based on file modification time
+- The newest encrypted backup (`.gpg`) is always preserved regardless of age
 - CI drill backups are retained for 7 days by default
 
 ## Backup Procedure

@@ -55,6 +55,45 @@ cleanup() {
   fi
 }
 
+validate_retention_days() {
+  local value="${1:-}"
+  if [[ ! "$value" =~ ^[1-9][0-9]*$ ]]; then
+    log_error "Invalid retention days: '${value}'. Must be a positive integer."
+    return 1
+  fi
+}
+
+apply_retention_policy() {
+  local backup_dir="${1-$BACKUP_DIR}"
+  local retention_days="${2-$RETENTION_DAYS}"
+
+  validate_retention_days "$retention_days" || return 1
+
+  log_info "Applying retention policy: ${retention_days} days"
+
+  if [ ! -d "$backup_dir" ]; then
+    return 0
+  fi
+
+  # Identify the newest encrypted backup so it is never deleted regardless of age
+  local newest_backup=""
+  local candidate
+  while IFS= read -r -d '' candidate; do
+    if [ -z "$newest_backup" ] || [ "$candidate" -nt "$newest_backup" ]; then
+      newest_backup="$candidate"
+    fi
+  done < <(find "$backup_dir" -name "*.gpg" -type f -print0 2>/dev/null || true)
+
+  local expired
+  while IFS= read -r -d '' expired; do
+    if [ -n "$newest_backup" ] && [ "$expired" = "$newest_backup" ]; then
+      log_info "Keeping newest backup despite age: $newest_backup"
+      continue
+    fi
+    rm -f "$expired"
+  done < <(find "$backup_dir" -name "*.gpg" -type f -mtime "+${retention_days}" -print0 2>/dev/null || true)
+}
+
 # ---- Backup Scope ----
 collect_backup_items() {
   local items=()
@@ -294,8 +333,7 @@ EOF
   rm -rf "$BACKUP_PATH"
 
   # Apply retention policy
-  log_info "Applying retention policy: ${RETENTION_DAYS} days"
-  find "$BACKUP_DIR" -name "*.gpg" -type f -mtime "+${RETENTION_DAYS}" -delete 2>/dev/null || true
+  apply_retention_policy "$BACKUP_DIR" "$RETENTION_DAYS"
 
   # Final integrity check
   log_info "Verifying backup integrity..."
@@ -317,6 +355,10 @@ main() {
         shift 2
         ;;
       --retention-days)
+        if [[ $# -lt 2 ]]; then
+          log_error "Missing value for --retention-days"
+          exit 1
+        fi
         RETENTION_DAYS="$2"
         shift 2
         ;;
@@ -333,7 +375,7 @@ main() {
         echo ""
         echo "Options:"
         echo "  --output-dir <path>       Backup output directory"
-        echo "  --retention-days <N>      Retention period in days (default: 90)"
+        echo "  --retention-days <N>      Retention period in days (positive integer, default: 90)"
         echo "  --gpg-recipient <id>      GPG recipient for encryption"
         echo "  --encryption-key <key>    Symmetric encryption key"
         echo "  --help                    Show this help"
@@ -346,7 +388,11 @@ main() {
     esac
   done
 
+  validate_retention_days "$RETENTION_DAYS" || exit 1
+
   perform_backup
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
