@@ -781,6 +781,8 @@ def _generate_silent_witness(
     video_hash: str,
     credential_secret: str,
     nullifier_secret: str,
+    verifier_scope: str,
+    epoch: int,
     output_dir: str | None,
     toolchain: ToolchainInfo,
     repo_root: Path = REPO_ROOT,
@@ -788,6 +790,12 @@ def _generate_silent_witness(
 ) -> int:
     if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
         raise BuildError("video hash must be a 32-byte hex string", exit_code=EXIT_USAGE)
+
+    if not re.match(r"^\d+$", verifier_scope):
+        raise BuildError("verifier_scope must be a non-negative decimal integer", exit_code=EXIT_USAGE)
+
+    if epoch < 0:
+        raise BuildError("epoch must be a non-negative integer", exit_code=EXIT_USAGE)
 
     hi_hex = video_hash[:32]
     lo_hex = video_hash[32:]
@@ -807,7 +815,9 @@ def _generate_silent_witness(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
             f'video_hash_hi = "{hi_dec}"\n'
-            f'video_hash_lo = "{lo_dec}"\n',
+            f'video_hash_lo = "{lo_dec}"\n'
+            f'verifier_scope = "{verifier_scope}"\n'
+            f'epoch = "{epoch}"\n',
             encoding="utf-8",
         )
 
@@ -820,11 +830,12 @@ def _generate_silent_witness(
         combined_out = proc_helper.stdout + proc_helper.stderr
         raw_fields = re.findall(r"Field\((-?\d+)\)", combined_out)
         values = [int(v) % BN254_MODULUS for v in raw_fields]
-        if len(values) != 2:
-            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}: {values}")
+        if len(values) != 3:
+            raise BuildError(f"Expected 3 Field values from helper, got {len(values)}: {values}")
 
         credential_root = f"0x{values[0]:064x}"
         nullifier = f"0x{values[1]:064x}"
+        domain_tag = f"0x{values[2]:064x}"
 
         circuit_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
@@ -832,7 +843,11 @@ def _generate_silent_witness(
             f'video_hash_hi = "{hi_dec}"\n'
             f'video_hash_lo = "{lo_dec}"\n'
             f'credential_root = "{credential_root}"\n'
-            f'nullifier = "{nullifier}"\n',
+            f'nullifier = "{nullifier}"\n'
+            f'verifier_scope = "{verifier_scope}"\n'
+            f'epoch = "{epoch}"\n'
+            f'domain_tag = "{domain_tag}"\n'
+            f'circuit_version = "2"\n',
             encoding="utf-8",
         )
 
@@ -1190,6 +1205,8 @@ def cmd_generate(
         credential_secret = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
         nullifier_secret = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
         output_dir = args.output_dir or (pos_args[3] if len(pos_args) > 3 else None)
+        verifier_scope = args.verifier_scope
+        epoch = args.epoch
 
         if not video_hash or not credential_secret or not nullifier_secret:
             raise BuildError(
@@ -1201,6 +1218,8 @@ def cmd_generate(
             video_hash=video_hash,
             credential_secret=credential_secret,
             nullifier_secret=nullifier_secret,
+            verifier_scope=verifier_scope,
+            epoch=epoch,
             output_dir=output_dir,
             toolchain=toolchain,
             repo_root=repo_root,
