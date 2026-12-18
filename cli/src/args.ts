@@ -164,6 +164,11 @@ const COMMAND_OPTIONS: Record<Exclude<Command, 'help'>, OptionSet> = {
     output: alias('o'),
     debug: toggle,
   },
+  'verify-bundle': {
+    bundle: alias('b'),
+    output: alias('o'),
+    debug: toggle,
+  },
   version: {},
   'compare-trust-policy': {
     'policy-a': text,

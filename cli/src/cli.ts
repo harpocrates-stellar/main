@@ -188,6 +188,42 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
   const { command, flags } = parsed
   const debugLog = makeDebugLog(flags.debug === 'true' || process.env.HARPOCRATES_DEBUG === '1')
 
+  try {
+    switch (command) {
+      case 'verify':
+        return await handleVerify(flags, debugLog)
+      case 'status':
+        return await handleStatus(flags, debugLog)
+      case 'check-compat':
+        return await handleCheckCompat(flags, debugLog)
+      case 'manifest':
+        return await handleManifest(flags, debugLog)
+      case 'hash':
+        return await handleHash(flags)
+      case 'verify-receipt':
+        return await handleVerifyReceipt(flags, debugLog)
+      case 'compare-receipt':
+        return await handleCompareReceipt(flags, debugLog)
+      case 'c2pa':
+        return await handleC2pa(flags, debugLog)
+      case 'verify-lineage':
+        return await handleVerifyLineage(flags, debugLog)
+      case 'verify-bundle':
+        return await handleVerifyBundle(flags, debugLog)
+      case 'compare-trust-policy':
+        return await handleCompareTrustPolicy(flags, debugLog)
+      case 'register':
+        return await handleRegister(flags, debugLog)
+      case 'version':
+        return printVersion()
+      case 'help':
+        return printHelp()
+      default:
+        return printUnknownCommand(command)
+    }
+  } catch (err) {
+    if (err instanceof CliUsageError) exit(2, err.message)
+    throw err
   switch (command) {
     case 'verify':
       return await handleVerify(flags, debugLog)
@@ -849,6 +885,21 @@ Commands:
   c2pa           Export C2PA authenticity assertions from a proof manifest.
   version        Print the CLI version.
   help           Show this help message.
+
+Register options:
+  --kind           Proof kind to register: "source" or "seal" (required).
+  --contract-id    Contract ID on Stellar (required).
+  --proof-id       Proof ID to register (required).
+  --video-hash     32-byte hex video hash (required).
+  --source-hash    32-byte hex source hash (required for source proofs).
+  --metadata-hash  32-byte hex metadata hash (required for seal proofs).
+  --rpc-url        Stellar RPC URL (default: testnet).
+  --network        Network: testnet, mainnet/public, futurenet, or a full passphrase (default: testnet).
+  --signer-file    Path to a file containing the signer secret key.
+  --dry-run        Simulate only; stop before submitting.
+  --output, -o     Output format: "text" (default) or "json".
+  The signer secret is read only from HARPOCRATES_SIGNER_SECRET or --signer-file,
+  never from a flag value, and is never logged.
 
 Status options:
   --contract-id     Contract ID on Stellar (required).

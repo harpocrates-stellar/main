@@ -49,6 +49,8 @@ node dist/cli.js check-compat --manifest proof.json \
 
 `check-compat` compares the bundle's `network` and `contractId` metadata against the selected configuration (resolving network aliases such as `testnet`, `mainnet`/`public`, and `futurenet` to their Stellar network passphrases). It exits `0` when compatible, `4` on `network_mismatch`, `5` on `contract_mismatch` (or when both network and contract mismatch), `2` on usage errors, and `8` on invalid/unreadable manifests or malformed contract IDs.
 
+`--network` accepts the aliases `testnet`, `mainnet`/`public`, and `futurenet` (case-insensitive), or a full Stellar network passphrase with text on both sides of `;` (for example `Test SDF Network ; September 2015`). Any other value, such as a misspelled alias, exits `2` with a usage error that lists the accepted aliases.
+
 To verify a signed verification receipt offline without hitting the RPC:
 
 ```sh
