@@ -80,6 +80,7 @@ class AppConfig:
     # External evidence fetch safety bounds
     external_fetch_connect_timeout_seconds: float = 5.0
     external_fetch_read_timeout_seconds: float = 10.0
+    external_fetch_total_timeout_seconds: float = 15.0
     external_fetch_max_response_bytes: int = 65_536
     # Owner-scoped credentials: each key may only register its own sourceAddress.
     register_scoped_keys: tuple[ScopedKey, ...] = ()
@@ -181,6 +182,7 @@ def load_config() -> AppConfig:
         stego_pool_max_workers=_int_env("STEGO_POOL_MAX_WORKERS", 4),
         external_fetch_connect_timeout_seconds=_float_env("EXTERNAL_FETCH_CONNECT_TIMEOUT_SECONDS", 5.0),
         external_fetch_read_timeout_seconds=_float_env("EXTERNAL_FETCH_READ_TIMEOUT_SECONDS", 10.0),
+        external_fetch_total_timeout_seconds=_float_env("EXTERNAL_FETCH_TOTAL_TIMEOUT_SECONDS", 15.0),
         external_fetch_max_response_bytes=_int_env("EXTERNAL_FETCH_MAX_RESPONSE_BYTES", 65_536),
         register_scoped_keys=parse_scoped_keys(_str_env("REGISTER_SCOPED_KEYS")),
         job_file_ttl_seconds=_job_file_ttl_env(),
