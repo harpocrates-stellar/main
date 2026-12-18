@@ -84,7 +84,7 @@ only when `--receipt` is supplied, never a fabricated `valid`), and
 `hirpocrates.export.v1` (`unsigned: true`). It contains only public manifest
 and registry fields; it never carries media bytes, witness values, secrets,
 proof bytes, or signing keys, and the exporter never signs. Out-of-band you
-sign the result with your own C2PA signer. Missing `--manifest` or an `--output` path that resolves to the same file as an input path (including symlink aliases) exits 2 without modifying the input file; malformed, unsupported, or unreadable input exits 8. The export is
+sign the result with your own C2PA signer. Missing `--manifest` or an `--output` path that resolves to the same file as an input path (including symlink aliases) exits 2 without modifying the input file; malformed, unsupported, or unreadable input exits 8. File outputs from `manifest --output` and `c2pa --output` are written atomically: the CLI writes to a temporary sibling file and renames it into place, so an interrupted run does not leave a truncated destination. If writing or renaming fails, the temporary file is removed and the existing destination is left unchanged. The export is
 deterministic, so the same manifest and receipt always produce the same bytes
 (reproducible in CI via `devx/validate_c2pa_fixture.py`).
 
