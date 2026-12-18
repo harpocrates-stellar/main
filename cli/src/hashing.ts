@@ -9,6 +9,8 @@ export function sha256(data: string | Uint8Array): string {
  * Serialise a JSON-serialisable value with recursive dictionary-key
  * sorting and no extra whitespace. This matches Python's
  * `json.dumps(v, sort_keys=True, separators=(',', ':'))`.
+ *
+ * Errors for undefined members, consistent with JSON serialisation rules.
  */
 function canonicalize(value: unknown): string {
   if (value === null) {
@@ -22,13 +24,26 @@ function canonicalize(value: unknown): string {
   if (typeof value === 'object') {
     const obj = value as Record<string, unknown>
     const keys = Object.keys(obj).sort()
-    const entries = keys.map((key) => JSON.stringify(key) + ':' + canonicalize(obj[key]))
+    const entries = keys.map((key) => {
+      const val = obj[key as keyof typeof obj]
+      if (val === undefined) {
+        throw new Error(
+          `undefined member encountered in canonicalHash: keys must be JSON-serialisable`,
+        )
+      }
+      return JSON.stringify(key) + ':' + canonicalize(val)
+    })
     return '{' + entries.join(',') + '}'
   }
 
   // Primitives (string, number, boolean) and anything JSON.stringify
-  // handles directly (including undefined -> undefined, but callers pass
-  // JSON-serialisable values).
+  // handles directly. Undefined values are rejected consistent with JSON.
+  if (value === undefined) {
+    throw new Error(
+      `undefined member encountered in canonicalHash: keys must be JSON-serialisable`,
+    )
+  }
+
   return JSON.stringify(value)
 }
 
