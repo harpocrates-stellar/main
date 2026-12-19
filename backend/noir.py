@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from config import NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
 from tracing import traced
+
+DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = NOIR_PROOF_TIMEOUT_SECONDS_DEFAULT
+
+
+def configure_noir_timeout(timeout_seconds: int) -> None:
+    """Apply the validated Noir proof timeout from application configuration."""
+    global DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+    DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS = timeout_seconds
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -36,6 +44,8 @@ def generate_silent_witness(
     nullifier_secret: str,
     verifier_scope: str = "0",
     epoch: int = 0,
+    *,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Generate a single Silent Witness proof."""
     if validate_prover_inputs is not None:
@@ -78,7 +88,11 @@ def generate_silent_witness(
         check=False,
         capture_output=True,
         text=True,
-        timeout=int(os.getenv("NOIR_PROOF_TIMEOUT_SECONDS", "180")),
+        timeout=(
+            timeout_seconds
+            if timeout_seconds is not None
+            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+        ),
     )
 
     if completed.returncode != 0:
@@ -98,6 +112,8 @@ def generate_aggregated_proof(
     video_hashes: list[str],
     credential_secret: str,
     nullifier_secret: str,
+    *,
+    timeout_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Generate a bounded aggregated proof for multiple video hashes.
 
@@ -159,7 +175,11 @@ def generate_aggregated_proof(
         check=False,
         capture_output=True,
         text=True,
-        timeout=int(os.getenv("NOIR_PROOF_TIMEOUT_SECONDS", "300")),
+        timeout=(
+            timeout_seconds
+            if timeout_seconds is not None
+            else DEFAULT_NOIR_PROOF_TIMEOUT_SECONDS
+        ),
     )
 
     if completed.returncode != 0:

@@ -132,8 +132,13 @@ from storage import get_job_output_path
 from retention import init_retention_worker
 from metrics import collector as metrics_collector
 try:
-    from noir import generate_silent_witness, generate_aggregated_proof
+    from noir import (
+        configure_noir_timeout,
+        generate_aggregated_proof,
+        generate_silent_witness,
+    )
 except ImportError:
+    configure_noir_timeout = None
     generate_silent_witness = None
     generate_aggregated_proof = None
 from envelope import ALLOWED_TIERS, validate_v2 as validate_embed_metadata
@@ -146,7 +151,14 @@ from metadata_errors import (
 )
 from schema import discover_schemas, resolve_schema, validate_selective_disclosure_input
 from verification_receipt import build_verification_receipt
-from stego import StegoLimitExceededError, canonical_metadata_hash, embed_metadata, extract_metadata, sha256_file
+from stego import (
+    StegoLimitExceededError,
+    canonical_metadata_hash,
+    configure_stego_limits,
+    embed_metadata,
+    extract_metadata,
+    sha256_file,
+)
 from capture_attestation import (
     build_assurance_schema,
     canonical_attestation_hash,
@@ -389,6 +401,13 @@ def clamp_lineage_limit(value: object, *, default: int = 25, maximum: int = 100)
 def create_app() -> Flask:
     load_dotenv()
     config = load_config()
+    configure_stego_limits(
+        memory_limit_bytes=config.stego_memory_limit_bytes,
+        cpu_limit_seconds=config.stego_cpu_limit_seconds,
+        pool_max_workers=config.stego_pool_max_workers,
+    )
+    if configure_noir_timeout is not None:
+        configure_noir_timeout(config.noir_proof_timeout_seconds)
     configure_tracing(
         enabled=config.tracing_enabled,
         service_name=config.tracing_service_name,
