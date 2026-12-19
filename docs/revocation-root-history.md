@@ -47,6 +47,11 @@ get_revocation_roots() -> Vec<RevocationRootEntry>
 // Admin-only: configure the grace window in ledgers (0..=MAX_REVOCATION_ROOT_GRACE_LEDGERS).
 set_revocation_root_grace_window(admin: Address, grace_ledgers: u32)
 
+A successful update emits the typed `RevocationRootGraceWindowSet` event
+with topics `["revroot", "grace", "set", admin]` and data fields
+`previous_grace_ledgers` and `new_grace_ledgers`. The previous value uses
+`DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS` when no explicit value has been stored.
+
 // Public read: return the active grace window in ledgers.
 get_revocation_root_grace_window() -> u32
 ```

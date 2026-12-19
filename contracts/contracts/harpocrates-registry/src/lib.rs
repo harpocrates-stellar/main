@@ -1712,6 +1712,16 @@ pub struct RevocationRootSet {
     pub revocation_root: BytesN<32>,
 }
 
+#[contractevent(topics = ["revroot", "grace"])]
+pub struct RevocationRootGraceWindowSet {
+    pub previous_grace_ledgers: u32,
+    pub new_grace_ledgers: u32,
+    #[topic]
+    pub set: Symbol,
+    #[topic]
+    pub set_by: Address,
+}
+
 #[contractevent(topics = ["nonrev", "check"])]
 pub struct NonRevocationChecked {
     #[topic]
@@ -6635,9 +6645,21 @@ impl HarpocratesRegistry {
         if grace_ledgers > MAX_REVOCATION_ROOT_GRACE_LEDGERS {
             panic_with_error!(&env, RegistryError::InvalidPublicInputs);
         }
+        let previous_grace_ledgers = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RevocationRootGraceWindow)
+            .unwrap_or(DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS);
         env.storage()
             .persistent()
             .set(&DataKey::RevocationRootGraceWindow, &grace_ledgers);
+        RevocationRootGraceWindowSet {
+            previous_grace_ledgers,
+            new_grace_ledgers: grace_ledgers,
+            set: Symbol::new(&env, "set"),
+            set_by: admin,
+        }
+        .publish(&env);
     }
 
     /// Return the configured grace window (in ledgers) for accepting previous

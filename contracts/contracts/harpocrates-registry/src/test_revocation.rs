@@ -220,6 +220,30 @@ fn test_revocation_root_emits_event() {
     );
 }
 
+/// Updating the grace window emits its previous value, new value, and admin.
+#[test]
+fn test_revocation_root_grace_window_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_revocation_root_grace_window(&admin, &50);
+
+    assert_eq!(client.get_revocation_root_grace_window(), 50);
+    let events = env.events().all().events();
+    assert_eq!(events.len(), 1, "expected one grace-window event");
+    let topics = &events[0].1;
+    assert_eq!(topics.len(), 4);
+    assert_eq!(topics.get(0).unwrap(), Symbol::new(&env, "revroot").into_val(&env));
+    assert_eq!(topics.get(1).unwrap(), Symbol::new(&env, "grace").into_val(&env));
+    assert_eq!(topics.get(2).unwrap(), Symbol::new(&env, "set").into_val(&env));
+    assert_eq!(topics.get(3).unwrap(), admin.into_val(&env));
+}
+
 // ---------------------------------------------------------------------------
 // Tests — check_non_revocation (end‑to‑end proof boundary)
 // ---------------------------------------------------------------------------

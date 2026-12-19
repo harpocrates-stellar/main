@@ -273,6 +273,7 @@ Production observers continue to rely on existing typed events:
 ["admin", "cancel", pending]      => current_admin
 ["admin", "accept", new_admin]     => previous_admin
 ["revroot", "set", root]          => {}
+["revroot", "grace", "set", admin] => previous_grace_ledgers, new_grace_ledgers
 ["nonrev", "check", root]        => nullifier, revocation_root
 ```
 
@@ -604,6 +605,7 @@ The registry emits typed Soroban events with `#[contractevent]`:
 ["admin", "cancel", pending]      => current_admin
 ["admin", "accept", new_admin]    => previous_admin
 ["revroot", "set", root]          => {}
+["revroot", "grace", "set", admin] => previous_grace_ledgers, new_grace_ledgers
 ["nonrev", "check", root]         => nullifier, revocation_root
 ["pause", "set", domain]          => paused_by, paused_at, expires_at
 ["pause", "clear", domain]        => unpaused_by, unpaused_at
