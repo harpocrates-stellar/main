@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,14 @@ except Exception:
 
 
 EXPORT_LOG_VERSION = "1.0.0"
+
+# Default upper bound on the decompressed size of an imported compressed
+# analytics log payload.
+MAX_IMPORT_BYTES = 4_194_304
+
+
+class AnalyticsImportError(ValueError):
+    """Raised when a compressed analytics log import payload is invalid or oversized."""
 
 
 VALID_SEVERITIES = {"debug", "info", "warning", "error", "critical", "fatal"}
@@ -616,15 +625,11 @@ class LogProcessor:
         serialized: str,
         compressed: bool = False,
         max_entries: int = 64,
+        max_import_bytes: int = MAX_IMPORT_BYTES,
     ) -> List[LogEntry]:
         data_str: str
         if compressed:
-            try:
-                decoded = base64.b64decode(serialized.encode("ascii"))
-                decompressed = gzip.decompress(decoded)
-                data_str = decompressed.decode("utf-8")
-            except Exception:
-                data_str = serialized
+            data_str = _decode_import_payload(serialized, max_import_bytes)
         else:
             data_str = serialized
 
@@ -826,16 +831,55 @@ def export_json_logs(
     )
 
 
+def _decompress_gzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        output = decompressor.decompress(data, max_bytes + 1)
+    except zlib.error as exc:
+        raise AnalyticsImportError("invalid gzip payload") from exc
+    if len(output) > max_bytes:
+        raise AnalyticsImportError(
+            f"decompressed payload exceeds the limit of {max_bytes} bytes"
+        )
+    if not decompressor.eof:
+        raise AnalyticsImportError("truncated gzip payload")
+    if decompressor.unconsumed_tail:
+        raise AnalyticsImportError(
+            f"decompressed payload exceeds the limit of {max_bytes} bytes"
+        )
+    if decompressor.unused_data:
+        raise AnalyticsImportError("trailing data after the gzip payload")
+    return output
+
+
+def _decode_import_payload(serialized: str, max_bytes: int) -> str:
+    try:
+        encoded = serialized.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise AnalyticsImportError("payload is not ascii base64") from exc
+    try:
+        decoded = base64.b64decode(encoded, validate=True)
+    except Exception as exc:
+        raise AnalyticsImportError("payload is not valid base64") from exc
+    decompressed = _decompress_gzip_bounded(decoded, max_bytes)
+    try:
+        return decompressed.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AnalyticsImportError("decompressed payload is not valid utf-8") from exc
+
+
 def import_json_logs(
     serialized: str,
     compressed: bool = False,
     max_entries: int = 64,
+    max_import_bytes: int = MAX_IMPORT_BYTES,
 ) -> List[LogEntry]:
     proc = LogProcessor()
     return proc.import_json_logs(
         serialized=serialized,
         compressed=compressed,
         max_entries=max_entries,
+        max_import_bytes=max_import_bytes,
     )
 
 

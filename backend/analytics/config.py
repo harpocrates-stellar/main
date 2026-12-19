@@ -46,6 +46,7 @@ class AnalyticsLimits:
     max_total_redaction_nodes: int = 16_384
     max_endpoint_segments: int = 32
     max_export_bytes: int = 4_194_304
+    max_import_bytes: int = 4_194_304
     max_pending_nonces: int = 16_384
     max_session_id_bytes: int = 256
     max_concurrent_events: int = 512
@@ -59,6 +60,7 @@ class AnalyticsLimits:
             ("max_total_redaction_nodes", self.max_total_redaction_nodes),
             ("max_endpoint_segments", self.max_endpoint_segments),
             ("max_export_bytes", self.max_export_bytes),
+            ("max_import_bytes", self.max_import_bytes),
             ("max_pending_nonces", self.max_pending_nonces),
             ("max_session_id_bytes", self.max_session_id_bytes),
             ("max_concurrent_events", self.max_concurrent_events),
@@ -240,6 +242,10 @@ def load_analytics_config(**overrides) -> AnalyticsConfig:
     raw_max_event_bytes = _safe_int(os.getenv("ANALYTICS_MAX_EVENT_BYTES"), None)
     if raw_max_event_bytes is not None:
         config.limits.max_event_bytes = _clamp(raw_max_event_bytes, 1)
+
+    raw_max_import_bytes = _safe_int(os.getenv("ANALYTICS_MAX_IMPORT_BYTES"), None)
+    if raw_max_import_bytes is not None:
+        config.limits.max_import_bytes = _clamp(raw_max_import_bytes, 1)
 
     raw_max_log_entries = _safe_int(os.getenv("ANALYTICS_MAX_LOG_ENTRIES"), None)
     if raw_max_log_entries is not None:
