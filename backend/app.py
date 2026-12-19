@@ -2311,6 +2311,9 @@ def create_app() -> Flask:
         app.webhook_worker = webhook_worker
 
     @app.post("/api/noir/silent-witness/aggregate")
+    @limiter.limit(config.ratelimit_aggregate_proof)
+    @require_capacity(admission_controller)
+    @idempotent("silent-witness-aggregate")
     def silent_witness_aggregate():
         """Generate a bounded aggregated proof for multiple video hashes.
 
