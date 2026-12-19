@@ -367,7 +367,9 @@ fn test_dispute_ttl_extension_and_ledger_advancement() {
 #[test]
 fn proof_ttl_accepts_minimum_and_maximum() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
 
     client.set_proof_ttl(&admin, &1);
     assert_eq!(client.get_proof_ttl(), 1);
@@ -379,7 +381,9 @@ fn proof_ttl_accepts_minimum_and_maximum() {
 #[test]
 fn proof_ttl_rejects_zero_and_values_above_maximum() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
 
     for invalid_ttl in [0, MAX_PROOF_TTL_SECS + 1] {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
