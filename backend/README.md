@@ -66,6 +66,7 @@ reports key names only.
 | ANALYTICS_DURABLE_PATH | string |  |  | Path for durable analytics logs | no | no |
 | ANALYTICS_EXPORT_TOKEN_REQUIRED | string |  |  | Require export token for analytics data export | yes | no |
 | ANALYTICS_MAX_EVENT_BYTES | string |  |  | Maximum size of an analytics event in bytes | no | no |
+| ANALYTICS_MAX_IMPORT_BYTES | string |  |  | Maximum decompressed size of a compressed analytics log import in bytes | no | no |
 | ANALYTICS_MAX_LOG_ENTRIES | string |  |  | Maximum number of log entries per analytics request | no | no |
 | ANALYTICS_PERSISTENCE_ENABLED | string |  |  | Enable or disable analytics persistence to durable storage | no | no |
 | ANALYTICS_ROLLOUT | string | RolloutPhase.SHADOW |  | Analytics rollout phase (off, shadow, canary, full) | no | no |
@@ -106,6 +107,7 @@ reports key names only.
 | OTEL_SERVICE_NAME | string |  |  | Service name for OpenTelemetry traces | no | no |
 | OTEL_TRACES_SAMPLER_ARG | float | 0.1 | must be between 0 and 1 inclusive | Sampling ratio for OpenTelemetry traces (0.0 to 1.0) | no | no |
 | PORT | string | 5050 |  | Port to bind the Flask server | no | no |
+| RATELIMIT_AGGREGATE_PROOF | string |  |  | Rate limit for aggregate proof endpoint (flask-limiter format, e.g., '10 per minute') | no | no |
 | RATELIMIT_EMBED | string |  |  | Rate limit for embed endpoint (flask-limiter format, e.g., '30 per minute') | no | no |
 | RATELIMIT_ENABLED | boolean | true |  | Enable or disable rate limiting | no | no |
 | RATELIMIT_EXTRACT | string |  |  | Rate limit for extract endpoint (flask-limiter format) | no | no |
@@ -279,6 +281,12 @@ NOIR_PROOF_TIMEOUT_SECONDS=180
 The product flow now uses browser-side Noir JS and bb.js, so user-entered
 private seeds stay in the browser. This endpoint is kept for local parity tests,
 debugging, and CI-style proof generation.
+
+`POST /api/noir/silent-witness/aggregate` applies the same protections:
+per-client rate limit (`RATELIMIT_AGGREGATE_PROOF`, default `10 per minute`),
+admission control, and the `silent-witness-aggregate` idempotency scope.
+Idempotency records store only the request digest and cached response/status,
+never raw request secrets.
 
 ## Database Migrations
 

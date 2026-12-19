@@ -43,6 +43,7 @@ class AppConfig:
     ratelimit_embed: str
     ratelimit_extract: str
     ratelimit_silent_witness: str
+    ratelimit_aggregate_proof: str
     ratelimit_register: str
     ratelimit_upload_session: str
     ratelimit_upload_chunk: str
@@ -145,6 +146,7 @@ def load_config() -> AppConfig:
         ratelimit_embed=_str_env("RATELIMIT_EMBED") or "30 per minute",
         ratelimit_extract=_str_env("RATELIMIT_EXTRACT") or "30 per minute",
         ratelimit_silent_witness=_str_env("RATELIMIT_SILENT_WITNESS") or "20 per minute",
+        ratelimit_aggregate_proof=_str_env("RATELIMIT_AGGREGATE_PROOF") or "10 per minute",
         ratelimit_register=_str_env("RATELIMIT_REGISTER") or "30 per minute",
         ratelimit_upload_session=_str_env("RATELIMIT_UPLOAD_SESSION") or "60 per minute",
         ratelimit_upload_chunk=_str_env("RATELIMIT_UPLOAD_CHUNK") or "240 per minute",
