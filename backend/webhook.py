@@ -19,6 +19,7 @@ from fetch_external import (
     ResponseTooLargeError,
     safe_urlopen,
 )
+from logging_utils import sanitize_exception
 
 LOGGER = logging.getLogger("harpocrates.webhook")
 if not LOGGER.handlers:
@@ -392,10 +393,11 @@ class WebhookWorker(threading.Thread):
         self.read_timeout = read_timeout
         self.max_response_bytes = max_response_bytes
         self.running = True
+        self._stop_event = threading.Event()
 
     def run(self):
         LOGGER.info("Starting webhook dispatcher thread")
-        while self.running:
+        while self.running and not self._stop_event.is_set():
             try:
                 deliveries = lease_deliveries(
                     limit=self.batch_size,
@@ -403,18 +405,26 @@ class WebhookWorker(threading.Thread):
                     read_timeout=self.read_timeout,
                 )
                 for delivery in deliveries:
+                    if not self.running or self._stop_event.is_set():
+                        break
                     dispatch_webhook(
                         delivery,
                         connect_timeout=self.connect_timeout,
                         read_timeout=self.read_timeout,
                         max_response_bytes=self.max_response_bytes,
                     )
-                
+
                 if not deliveries:
-                    time.sleep(self.poll_interval)
-            except Exception as e:
-                LOGGER.error(f"Error in webhook dispatcher: {e}")
-                time.sleep(self.poll_interval)
+                    self._stop_event.wait(timeout=self.poll_interval)
+            except Exception as exc:  # noqa: BLE001
+                sanitized = sanitize_exception(exc)
+                LOGGER.error(
+                    "Error in webhook dispatcher (%s): %s",
+                    sanitized["type"],
+                    sanitized["message"],
+                )
+                self._stop_event.wait(timeout=self.poll_interval)
 
     def stop(self):
         self.running = False
+        self._stop_event.set()

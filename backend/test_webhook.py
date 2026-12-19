@@ -11,6 +11,7 @@ from fetch_external import FetchResult
 from webhook import (
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
+    WebhookWorker,
     compute_lease_duration,
     dispatch_webhook,
     lease_deliveries,
@@ -406,3 +407,70 @@ def test_update_delivery_status_rejects_missing_lease_token(bad_token):
 
     assert updated is False
     cursor.execute.assert_not_called()
+
+
+def test_webhook_worker_stop_wakes_poll_wait_promptly():
+    import threading
+    import time
+
+    polled = threading.Event()
+
+    def empty_lease(**_kwargs):
+        polled.set()
+        return []
+
+    worker = WebhookWorker(poll_interval=30.0)
+    with mock.patch("webhook.lease_deliveries", side_effect=empty_lease):
+        worker.start()
+        assert polled.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        worker.stop()
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+    assert not worker.is_alive()
+    assert elapsed < 1.0
+
+
+def test_webhook_worker_sanitizes_dispatcher_loop_errors_and_stops_promptly(caplog):
+    import logging
+    import threading
+    import time
+
+    failed = threading.Event()
+    raw_secret = "super-secret-bearer-token-998877"
+    raw_path = "/var/private/keys/webhook.pem"
+
+    def failing_lease(**_kwargs):
+        failed.set()
+        raise RuntimeError(f"auth failed Bearer {raw_secret} reading {raw_path}")
+
+    worker = WebhookWorker(poll_interval=30.0)
+    with (
+        mock.patch("webhook.lease_deliveries", side_effect=failing_lease),
+        caplog.at_level(logging.ERROR, logger="harpocrates.webhook"),
+    ):
+        worker.start()
+        assert failed.wait(timeout=2.0)
+
+        # Wait briefly for the error handler to log before stopping.
+        deadline = time.monotonic() + 2.0
+        while not caplog.records and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        t0 = time.monotonic()
+        worker.stop()
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+
+    assert not worker.is_alive()
+    assert elapsed < 1.0
+    error_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert error_messages
+    combined = "\n".join(error_messages)
+    assert "RuntimeError" in combined
+    assert "[redacted]" in combined
+    assert "[path]" in combined
+    assert raw_secret not in combined
+    assert raw_path not in combined
