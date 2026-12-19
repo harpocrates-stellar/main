@@ -26,6 +26,27 @@ cargo test
 stellar contract build
 ```
 
+## Proof TTL bounds
+
+`set_proof_ttl` and the timelocked `SetProofTtl` action accept TTL values
+from **1 second through 31,536,000 seconds (365 days)**, inclusive.
+Zero is not accepted as a configured TTL; leaving the setting unset retains
+`DEFAULT_PROOF_TTL_SECS = 0` for non-expiring proofs. Invalid configured
+values revert with `RegistryError::InvalidProofTtl` (code 117).
+
+Validation runs both when a timelock proposal is created and again when its
+action is dispatched.
+
+Focused checks:
+
+```bash
+cd contracts
+cargo test -p harpocrates-registry proof_ttl
+cargo test -p harpocrates-registry timelocked_proof_ttl
+cargo test -p harpocrates-registry error_abi
+cargo fmt --check
+```
+
 ## Proof status and revocation ledger
 
 `get_proof_status(proof_id)` keeps returning `Valid`, `Revoked`, `Expired`, or
