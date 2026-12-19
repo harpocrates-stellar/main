@@ -21,6 +21,11 @@ from tracing import traced
 
 import numpy as np
 
+from config import (
+    STEGO_CPU_LIMIT_SECONDS_DEFAULT,
+    STEGO_MEMORY_LIMIT_BYTES_DEFAULT,
+    STEGO_POOL_MAX_WORKERS_DEFAULT,
+)
 from envelope import (
     MAGIC_V1,
     MAGIC_V2,
@@ -33,12 +38,31 @@ from envelope import (
 BORDER_BLOCK = 6
 BORDER_STRIDE = 2
 
-DEFAULT_STEGO_MEMORY_LIMIT_BYTES = int(os.getenv("STEGO_MEMORY_LIMIT_BYTES", str(536_870_912)))
-DEFAULT_STEGO_CPU_LIMIT_SECONDS = int(os.getenv("STEGO_CPU_LIMIT_SECONDS", "60"))
-DEFAULT_STEGO_POOL_MAX_WORKERS = int(os.getenv("STEGO_POOL_MAX_WORKERS", "4"))
+DEFAULT_STEGO_MEMORY_LIMIT_BYTES = STEGO_MEMORY_LIMIT_BYTES_DEFAULT
+DEFAULT_STEGO_CPU_LIMIT_SECONDS = STEGO_CPU_LIMIT_SECONDS_DEFAULT
+DEFAULT_STEGO_POOL_MAX_WORKERS = STEGO_POOL_MAX_WORKERS_DEFAULT
 
 _STEGO_POOL: ProcessPoolExecutor | None = None
 _STEGO_POOL_LOCK = threading.Lock()
+
+
+def configure_stego_limits(
+    *,
+    memory_limit_bytes: int | None = None,
+    cpu_limit_seconds: int | None = None,
+    pool_max_workers: int | None = None,
+) -> None:
+    """Apply validated stego resource limits from application configuration."""
+    global DEFAULT_STEGO_MEMORY_LIMIT_BYTES
+    global DEFAULT_STEGO_CPU_LIMIT_SECONDS
+    global DEFAULT_STEGO_POOL_MAX_WORKERS
+    if memory_limit_bytes is not None:
+        DEFAULT_STEGO_MEMORY_LIMIT_BYTES = memory_limit_bytes
+    if cpu_limit_seconds is not None:
+        DEFAULT_STEGO_CPU_LIMIT_SECONDS = cpu_limit_seconds
+    if pool_max_workers is not None:
+        DEFAULT_STEGO_POOL_MAX_WORKERS = pool_max_workers
+    _reset_stego_pool()
 
 
 class StegoError(RuntimeError):

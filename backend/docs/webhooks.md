@@ -222,7 +222,12 @@ Deliveries are leased before dispatch so multiple workers do not send the same
 row concurrently:
 
 - up to 10 ready deliveries are leased at a time;
-- a lease lasts 30 seconds;
+- each lease stores a unique `lease_token` and is sized to cover a sequential
+  batch (`batch_size * (connect_timeout + read_timeout) + 15s` buffer, or 165
+  seconds with the default settings);
+- status updates are fenced by `lease_token`, so if a lease expires and another
+  worker acquires the delivery, the late worker's update is ignored instead of
+  overwriting the newer attempt;
 - the worker polls every 2 seconds;
 - if a worker dies before updating a delivery, the lease expires and the
   delivery becomes eligible again.

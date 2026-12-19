@@ -26,6 +26,29 @@ Response headers include the source video hash, embedded video hash, and
 canonical metadata hash. The frontend registers the embedded video hash on
 Stellar.
 
+### Canonical metadata hash
+
+The canonical metadata hash is the SHA-256 of the metadata serialized as
+compact JSON (`separators=(",", ":")`) with sorted keys. The same bytes are
+what gets embedded in the envelope. Two rules keep one statement mapped to
+one hash:
+
+- **Hex digest fields are lowercased.** `sourceHash` and `proofId` accept
+  either upper- or lowercase hex on input. Before hashing and embedding they
+  are folded to lowercase, so `AB…` and `ab…` hash the same. Other fields
+  keep their case. Lowercase input hashes exactly as it did before this rule.
+- **Non-finite numbers are rejected.** `NaN`, `Infinity` and `-Infinity`
+  (including overflowing literals such as `1e999`) are not valid JSON. They
+  are rejected anywhere in the metadata, nested values and unknown v2 fields
+  included, with `400 METADATA_INVALID_FIELD`. `field` is set only when the
+  value sits under a known base field (for example `version`); unknown key
+  names are never echoed. Envelopes that carry such values unpack as
+  "no metadata".
+
+Compatibility: a hash recorded before this change for metadata whose
+`sourceHash` or `proofId` was submitted in upper- or mixed-case will not match
+the hash recomputed now. Recompute it from the lowercased statement.
+
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.
 
@@ -68,6 +91,8 @@ reports key names only.
 | ANALYTICS_MAX_EVENT_BYTES | string |  |  | Maximum size of an analytics event in bytes | no | no |
 | ANALYTICS_MAX_IMPORT_BYTES | string |  |  | Maximum decompressed size of a compressed analytics log import in bytes | no | no |
 | ANALYTICS_MAX_LOG_ENTRIES | string |  |  | Maximum number of log entries per analytics request | no | no |
+| ANALYTICS_MAX_NONCES_PER_SESSION | integer | 512 | must be positive | Maximum stored replay-protection nonces per session tag before evicting that session's oldest entries | no | no |
+| ANALYTICS_MAX_PENDING_NONCES | integer | 16384 | must be positive | Global maximum stored replay-protection nonces across all sessions (last-resort cap) | no | no |
 | ANALYTICS_PERSISTENCE_ENABLED | string |  |  | Enable or disable analytics persistence to durable storage | no | no |
 | ANALYTICS_ROLLOUT | string | RolloutPhase.SHADOW |  | Analytics rollout phase (off, shadow, canary, full) | no | no |
 | ANALYTICS_SAMPLING_RATE | string |  |  | Sampling rate for analytics (0.0 to 1.0) | no | no |
@@ -99,7 +124,7 @@ reports key names only.
 | METRICS_ENABLED | boolean | true |  | Enable or disable the Prometheus metrics endpoint | no | no |
 | METRICS_PATH | string | /metrics |  | URL path for the Prometheus metrics endpoint | no | no |
 | METRICS_TOKEN | string |  |  | Authentication token for the metrics endpoint (Bearer token) | yes | no |
-| NOIR_PROOF_TIMEOUT_SECONDS | string | 300 |  | Timeout for Noir proof generation (seconds) | no | no |
+| NOIR_PROOF_TIMEOUT_SECONDS | integer | 180 | 1..3600 | Timeout for Noir proof generation (seconds) | no | no |
 | NOIR_WORKER_ENABLED | boolean | app_env != "production" |  | Enable or disable the Noir worker for proof generation | no | no |
 | OTEL_ENABLED | boolean | false |  | Enable or disable OpenTelemetry tracing | no | no |
 | OTEL_EXPORTER_OTLP_TRACES_ENDPOINT | string |  |  | OTLP/HTTP endpoint for exporting traces | no | no |
@@ -124,6 +149,9 @@ reports key names only.
 | RETENTION_INTERVAL_SECONDS | integer | 3600 | must be positive | Interval between retention worker runs (seconds) | no | no |
 | RETENTION_WORKER_ENABLED | boolean | false |  | Enable or disable the retention worker | no | no |
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |
+| STEGO_CPU_LIMIT_SECONDS | integer | 60 | 1..3600 | CPU time limit per steganography worker process (seconds) | no | no |
+| STEGO_MEMORY_LIMIT_BYTES | integer | 536870912 | 16777216..17179869184 | Virtual memory limit per steganography worker process (bytes) | no | no |
+| STEGO_POOL_MAX_WORKERS | integer | 4 | 1..64 | Maximum worker processes in the steganography pool | no | no |
 | TRUSTED_PROXIES | list of strings |  |  | Comma-separated list of trusted proxy CIDR ranges for IP address resolution | no | no |
 | UPLOAD_CHUNK_BYTES | string |  |  | Size of upload chunks in bytes (clamped between 4096 and 1048576) | no | no |
 | UPLOAD_SESSION_TTL_SECONDS | integer | 3600 | must be non-negative (0 disables expiry) | Time-to-live for upload sessions in seconds | no | no |
