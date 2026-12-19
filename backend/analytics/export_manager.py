@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -85,11 +88,7 @@ CONSENT_STATE_NEVER_COLLECTED = "never_collected"
 CONSENT_STATE_WITHDRAWN = "withdrawn"
 CONSENT_STATE_GRANTED = "granted"
 
-_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 _SAFE_CLASS_RE = re.compile(r"[^a-z0-9_.-]")
-
-# Version stamped on deletion preview payloads so consumers can detect format changes.
-DELETION_PREVIEW_SCHEMA_VERSION = "analytics-deletion-preview-v1"
 
 
 class TenantAuthorizationError(PermissionError):
@@ -243,15 +242,19 @@ class ExportArtifact:
     rollout_phase: str = "shadow"
     redaction_version: str = "harpocrates-redaction-v1"
     encryption_at_rest: bool = False
+    # Server-selected, filesystem-safe name. Never derived from user input.
+    server_file_name: str = ""
+    # Caller-requested display label. Only populated for authorized output.
+    display_label: Optional[str] = None
     # Consent policy revision in effect when the underlying data was collected.
     # Entries collected under no recorded policy are reported as never_collected
     # rather than being conflated with withdrawn consent.
     consent_policy_revision: Optional[str] = None
     consent_state: str = CONSENT_STATE_NEVER_COLLECTED
-    # Server-selected, filesystem-safe name. Never derived from user input.
-    server_file_name: str = ""
-    # Caller-requested display label. Only populated for authorized output.
-    display_label: Optional[str] = None
+
+    # Completion receipt (see docs/analytics-export-receipts.md). Metadata only:
+    # scope, policy revision, counts and the output digest, never entries.
+    receipt: dict[str, Any] | None = None
     # Verifiable tenant data export manifest binding record classes and redaction policy.
     manifest: Optional["TenantExportManifest"] = None
     # Completion receipt: scope metadata, policy revision, counts, and output digest.
@@ -448,6 +451,74 @@ def build_tenant_export_manifest(
     return manifest
 
 
+def _decompress_payload_bounded(compressed: bytes) -> Tuple[Optional[bytes], Optional[str]]:
+    """Inflate gzip bytes while refusing to exceed the decompression bound."""
+    chunks: List[bytes] = []
+    total = 0
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as reader:
+            while True:
+                chunk = reader.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES:
+                    return None, "payload_decompression_exceeds_bound"
+                chunks.append(chunk)
+    except Exception:
+        return None, "payload_decompression_failed"
+    return b"".join(chunks), None
+
+
+def inspect_export_payload(serialized_payload: Any) -> Tuple[Optional[List[Any]], List[str]]:
+    """Parse a tenant export payload into its entry list, decoding compressed payloads.
+
+    Returns ``(entries, errors)``. ``entries`` is the parsed entry list on
+    success and ``None`` on failure, in which case ``errors`` carries at least
+    one machine-readable reason. Payloads that cannot be parsed as an entry
+    list, including compressed payloads that cannot be decoded or inflated
+    within the configured bounds, are never reported as inspected.
+    """
+    errors: List[str] = []
+    if isinstance(serialized_payload, str):
+        try:
+            parsed = json.loads(serialized_payload)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, list):
+            return parsed, errors
+        if parsed is not None:
+            # Valid JSON that is not an entry list (for example an object) can
+            # never satisfy the entry-count or leak checks: fail closed.
+            errors.append("payload_not_entry_list")
+            return None, errors
+        compact = "".join(serialized_payload.split())
+        if compact and _BASE64_PAYLOAD_RE.match(compact):
+            if len(compact) > VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS:
+                return None, ["payload_compressed_exceeds_bound"]
+            try:
+                compressed = base64.b64decode(compact, validate=True)
+            except Exception:
+                compressed = None
+            if compressed is not None:
+                inflated, decode_error = _decompress_payload_bounded(compressed)
+                if decode_error is not None:
+                    return None, [decode_error]
+                if inflated is not None:
+                    try:
+                        decoded_parsed = json.loads(inflated.decode("utf-8"))
+                    except Exception:
+                        decoded_parsed = None
+                    if isinstance(decoded_parsed, list):
+                        return decoded_parsed, errors
+                    errors.append("payload_not_entry_list")
+                    return None, errors
+        errors.append("payload_unparseable")
+        return None, errors
+    errors.append("payload_unparseable")
+    return None, errors
+
+
 def verify_tenant_export_manifest(
     manifest: TenantExportManifest,
     serialized_payload: str,
@@ -497,15 +568,15 @@ def verify_tenant_export_manifest(
         if not hmac.compare_digest(manifest.tenant_tag or "", expected_tenant_tag):
             errors.append("tenant_tag_mismatch")
 
-    # Inspect uncompressed JSON payloads for leaked sensitive keys or credential markers.
-    try:
-        parsed = json.loads(serialized_payload)
-    except Exception:
-        parsed = None
-    if isinstance(parsed, list):
-        if len(parsed) != manifest.entry_count:
+    # Inspect the payload for entry-count agreement and leaked sensitive keys
+    # or credential markers. Compressed payloads are decoded within the
+    # verification bounds above; an uninspectable payload never passes.
+    entries, inspect_errors = inspect_export_payload(serialized_payload)
+    errors.extend(inspect_errors)
+    if entries is not None:
+        if len(entries) != manifest.entry_count:
             errors.append("entry_count_mismatch")
-        for item in parsed:
+        for item in entries:
             if not isinstance(item, dict):
                 continue
             labels = item.get("labels")
@@ -548,14 +619,6 @@ def resolve_consent_state(entries: List[LogEntry]) -> Tuple[Optional[str], str]:
     if granted:
         return revision, CONSENT_STATE_GRANTED
     return revision, CONSENT_STATE_WITHDRAWN
-
-
-def sanitize_display_label(label: Optional[str]) -> Optional[str]:
-    """Return a bounded, printable display label. Never used for filesystem paths."""
-    if label is None:
-        return None
-    cleaned = "".join(ch for ch in str(label) if ch.isprintable())
-    return cleaned[:128]
 
 
 def export_policy_revision(policy: ExportPolicy) -> str:
@@ -670,7 +733,10 @@ class ExportManager:
         start_time: Optional[float] = None,
         end_time: Optional[float] = None,
     ) -> Tuple[Optional[ExportArtifact], str, int]:
-        """Create an export artifact from the given or stored log entries.
+        """Create an export of ``entries`` (or the processor's buffer).
+
+        ``requested_max_entries`` is the limit the requester asked for, if
+        any; it is only recorded in the completion receipt's scope.
 
         ``start_time`` and ``end_time`` are UTC epoch-second boundaries that
         bound which entries are considered before any storage access.  The range
@@ -779,10 +845,10 @@ class ExportManager:
                 rollout_phase=rollout_phase,
                 redaction_version=redaction_version,
                 encryption_at_rest=False,
-                consent_policy_revision=consent_revision,
-                consent_state=consent_state,
                 server_file_name=self.generate_server_file_name(artifact_id, use_compress),
                 display_label=sanitize_display_label(display_label) if export_token_verified else None,
+                consent_policy_revision=consent_revision,
+                consent_state=consent_state,
                 manifest=manifest,
             )
             # Build a privacy-safe completion receipt. Never include raw entry values.
@@ -822,6 +888,51 @@ class ExportManager:
             self._artifacts[artifact_id] = artifact
             self._artifact_queue.append(artifact_id)
             return artifact, serialized, count
+
+    @staticmethod
+    def _build_receipt(
+        artifact: ExportArtifact,
+        *,
+        policy: ExportPolicy,
+        entry_source: str,
+        candidate_count: int,
+        export_token_verified: bool,
+        requested_max_entries: int | None,
+        output_digest: str,
+    ) -> dict[str, Any]:
+        """Completion receipt for ``artifact``: built from settings, counts and
+        digests only, so no entry field (ids, messages, labels, account or
+        session tags) can reach it."""
+        return {
+            "receipt_version": EXPORT_RECEIPT_VERSION,
+            "artifact_id": artifact.artifact_id,
+            "completed_at_epoch_seconds": artifact.generated_at_epoch_seconds,
+            "scope": {
+                "entry_source": entry_source,
+                "requested_max_entries": (
+                    requested_max_entries
+                    if isinstance(requested_max_entries, int) and not isinstance(requested_max_entries, bool)
+                    else None
+                ),
+                "candidate_count": candidate_count if export_token_verified else None,
+                "exported_count": artifact.entry_count,
+                "max_entries": policy.max_artifacts_per_export,
+                "max_bytes": policy.max_artifact_bytes,
+                "include_sampled_out_events": policy.include_sampled_out_events,
+                "export_token_verified": bool(export_token_verified),
+                "compress": artifact.compress,
+                "rollout_phase": artifact.rollout_phase,
+            },
+            "policy_revision": export_policy_revision(policy),
+            "consent_policy_revision": (
+                artifact.consent_policy_revision if export_token_verified else None
+            ),
+            "consent_schema_version": CONSENT_SCHEMA_VERSION,
+            "redaction_version": artifact.redaction_version,
+            "format_version": artifact.schema_version,
+            "output_digest": "sha256:" + output_digest,
+            "payload_bytes": artifact.payload_bytes,
+        }
 
     def verify_artifact_manifest(
         self,

@@ -42,6 +42,23 @@ wall-clock ordering. Terminal jobs (`completed`, `failed`, `cancelled`) never
 transition back to `running` and ignore further progress updates.
 Heartbeats extend the lease only and never overwrite progress.
 
+## Worker recovery plan (read-only)
+
+After an unclean shutdown, `build_recovery_plan()` (also exposed as
+`worker_recovery_plan`, `plan_recovery`, `get_recovery_plan`, ...) inspects the
+in-memory job queue and on-disk job artifacts and returns a read-only plan
+listing abandoned leases and partial artifacts with explicit uncertainty.
+It never mutates job state or deletes files. Each plan carries a bounded
+`actions` list (default 10, configurable via `max_actions`).
+
+```python
+from worker import build_recovery_plan
+
+plan = build_recovery_plan(now=..., max_actions=5)
+assert plan["read_only"] is True
+assert len(plan["actions"]) <= 5
+```
+
 ## Cancellation vs. processing failure
 
 Intentional cancellation (via `POST /api/jobs/<id>/cancel` or a worker raising
@@ -88,6 +105,38 @@ they reach the logger or the job-failure record:
 Sanitized diagnostics are stored in the job's `result` error fields; the raw
 exception is never persisted.
 
+## `attempts` (worker attempt history)
+
+Every lease opens an attempt; the job keeps the newest
+`JOB_ATTEMPT_HISTORY_LIMIT` (10) attempts, oldest dropped first. The field is
+absent until the first lease.
+
+```json
+"attempts": [
+  { "attempt": 1, "worker_id": "worker-4182", "leased_at": "2026-10-18T16:00:01+00:00",
+    "ended_at": "2026-10-18T16:01:10+00:00", "outcome": "released",
+    "reason": "shutdown_grace_exceeded", "progress": { "phase": "embedding", "percent": 63.0 } },
+  { "attempt": 2, "worker_id": "worker-4190", "leased_at": "2026-10-18T16:01:12+00:00",
+    "ended_at": null, "outcome": null, "reason": null, "progress": null }
+]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `attempt` | 1-based attempt number. It keeps counting past the limit, so dropped attempts show as a gap. |
+| `worker_id` | Worker that held the lease. |
+| `leased_at` / `ended_at` | ISO 8601 UTC; `ended_at` is `null` while the attempt runs. |
+| `outcome` | `null` (running), `completed`, `failed` (fatal) or `released` (back to the queue for a retry). |
+| `reason` | Machine code for a failure or release: the exception class name (`ValueError`) or `shutdown_grace_exceeded`. |
+| `progress` | Last stored `{"phase", "percent"}` of that attempt, same rules as `progress` above. |
+
+The history holds metadata only. It never contains the request payload,
+uploaded media bytes, file paths, proof secrets or free-text error messages:
+`reason` and `worker_id` are stored only when they are plain codes
+(`[A-Za-z_][A-Za-z0-9_]*` and `[A-Za-z0-9_.-]+`, at most 64 characters) and
+are otherwise recorded as `null`. `fail_job(..., reason=...)` takes that code;
+the free-text `error` field is unchanged and never copied into the history.
+
 ## Processing deadlines
 
 Two separate limits, both off by default (`0`), so existing deployments keep
@@ -114,3 +163,23 @@ writing for a while. Until it returns, the job is marked as having an active
 writer and `sweep_job_files` keeps its files even past
 `HARPOCRATES_JOB_FILE_TTL_SECONDS`. When the process returns, the worker
 removes the partial output; the input follows the normal retention sweep.
+
+## Response headers on `GET /api/jobs/<id>/download`
+
+A completed `embed` job's download response includes the same evidence headers
+as the synchronous `/api/stego/embed` endpoint:
+
+| Header | Format | Description |
+| --- | --- | --- |
+| `X-Harpocrates-Source-Hash` | 64-char hex SHA-256 | Hash of the unmodified source file. |
+| `X-Harpocrates-Embedded-Hash` | 64-char hex SHA-256 | Hash of the output file with metadata embedded. |
+| `X-Harpocrates-Metadata-Hash` | 64-char hex SHA-256 | Canonical hash of the metadata envelope. |
+| `X-Harpocrates-Db-Event` | decimal integer string, e.g. `"42"` | Numeric id of the `proof_events` row recorded for this embed. Absent when no database is configured or the event carries no id. |
+
+### `X-Harpocrates-Db-Event` format
+
+The header value is always a plain decimal integer string (`"42"`, `"1001"`, …).
+It is never a Python dict repr. Cross-origin browser clients listed in
+`CORS_EXPOSE_HEADERS` can read it directly with `parseInt` or string comparison.
+The value matches the `id` returned by `db.insert_proof_event` and is identical
+across the synchronous embed response and the async job download response.

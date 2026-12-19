@@ -2,8 +2,10 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, List, Optional
 import urllib.request
@@ -30,6 +32,8 @@ LOGGER.setLevel(logging.INFO)
 _DEFAULT_CONNECT_TIMEOUT: float = 5.0
 _DEFAULT_READ_TIMEOUT: float = 10.0
 _DEFAULT_MAX_RESPONSE_BYTES: int = 65_536  # 64 KiB
+_DEFAULT_BATCH_SIZE: int = 10
+_DEFAULT_LEASE_BUFFER_SECONDS: float = 15.0
 
 
 MAX_RETRIES = 5
@@ -110,12 +114,43 @@ def queue_webhook_deliveries(event_id: int) -> None:
         conn.commit()
 
 
-def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
+def compute_lease_duration(
+    batch_size: int = _DEFAULT_BATCH_SIZE,
+    *,
+    connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = _DEFAULT_READ_TIMEOUT,
+    buffer_seconds: float = _DEFAULT_LEASE_BUFFER_SECONDS,
+) -> int:
+    """Compute a lease duration (seconds) sized for a sequential batch."""
+    effective_batch = max(1, int(batch_size))
+    per_delivery = max(0.0, float(connect_timeout)) + max(0.0, float(read_timeout))
+    total = effective_batch * per_delivery + max(0.0, float(buffer_seconds))
+    return max(1, math.ceil(total))
+
+
+def lease_deliveries(
+    limit: int = _DEFAULT_BATCH_SIZE,
+    lease_duration: Optional[int] = None,
+    *,
+    connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+    read_timeout: float = _DEFAULT_READ_TIMEOUT,
+) -> List[dict]:
     if not database_url():
         return []
 
+    effective_duration = (
+        compute_lease_duration(
+            limit,
+            connect_timeout=connect_timeout,
+            read_timeout=read_timeout,
+        )
+        if lease_duration is None
+        else lease_duration
+    )
+
     now = datetime.now(timezone.utc)
-    lease_expires = now + timedelta(seconds=lease_duration)
+    lease_expires = now + timedelta(seconds=effective_duration)
+    lease_token = uuid.uuid4().hex
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -123,7 +158,7 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
             cur.execute(
                 """
                 UPDATE webhook_deliveries
-                SET lease_expires_at = %s, updated_at = %s
+                SET lease_expires_at = %s, lease_token = %s, updated_at = %s
                 WHERE id IN (
                     SELECT id FROM webhook_deliveries
                     WHERE status IN ('pending', 'failed')
@@ -133,9 +168,9 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
                     FOR UPDATE SKIP LOCKED
                     LIMIT %s
                 )
-                RETURNING id, subscription_id, event_id, retry_count
+                RETURNING id, subscription_id, event_id, retry_count, lease_token
                 """,
-                (lease_expires, now, now, now, limit)
+                (lease_expires, lease_token, now, now, now, limit)
             )
             deliveries = [dict(row) for row in cur.fetchall()]
 
@@ -162,6 +197,7 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
                     results.append({
                         "delivery_id": d["id"],
                         "retry_count": d["retry_count"],
+                        "lease_token": d["lease_token"],
                         "url": row["url"],
                         "secret_key": row["secret_key"],
                         "payload": {
@@ -184,9 +220,21 @@ def lease_deliveries(limit: int = 10, lease_duration: int = 30) -> List[dict]:
         return results
 
 
-def update_delivery_status(delivery_id: int, success: bool, status_code: Optional[int], retry_count: int) -> None:
+def update_delivery_status(
+    delivery_id: int,
+    success: bool,
+    status_code: Optional[int],
+    retry_count: int,
+    lease_token: Optional[str] = None,
+) -> bool:
     if not database_url():
-        return
+        return False
+    if not lease_token:
+        LOGGER.warning(
+            "Webhook delivery %d: skipping status update without lease token",
+            delivery_id,
+        )
+        return False
     now = datetime.now(timezone.utc)
 
     status = 'success'
@@ -207,12 +255,21 @@ def update_delivery_status(delivery_id: int, success: bool, status_code: Optiona
                 """
                 UPDATE webhook_deliveries
                 SET status = %s, retry_count = %s, next_retry_at = %s,
-                    last_response_code = %s, lease_expires_at = NULL, updated_at = %s
-                WHERE id = %s
+                    last_response_code = %s, lease_expires_at = NULL,
+                    lease_token = NULL, updated_at = %s
+                WHERE id = %s AND lease_token = %s
                 """,
-                (status, retry_count, next_retry_at, status_code, now, delivery_id)
+                (status, retry_count, next_retry_at, status_code, now, delivery_id, lease_token)
             )
+            updated = cur.rowcount > 0
         conn.commit()
+
+    if not updated:
+        LOGGER.warning(
+            "Webhook delivery %d: stale lease token; status update ignored",
+            delivery_id,
+        )
+    return updated
 
 
 def sign_payload(payload_bytes: bytes, secret: str, timestamp: int) -> str:
@@ -310,23 +367,48 @@ def dispatch_webhook(
         )
 
     update_delivery_status(
-        delivery["delivery_id"], success, status_code, delivery["retry_count"]
+        delivery["delivery_id"],
+        success,
+        status_code,
+        delivery["retry_count"],
+        lease_token=delivery.get("lease_token"),
     )
 
 
 class WebhookWorker(threading.Thread):
-    def __init__(self, poll_interval: float = 2.0):
+    def __init__(
+        self,
+        poll_interval: float = 2.0,
+        *,
+        batch_size: int = _DEFAULT_BATCH_SIZE,
+        connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
+        read_timeout: float = _DEFAULT_READ_TIMEOUT,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ):
         super().__init__(daemon=True)
         self.poll_interval = poll_interval
+        self.batch_size = batch_size
+        self.connect_timeout = connect_timeout
+        self.read_timeout = read_timeout
+        self.max_response_bytes = max_response_bytes
         self.running = True
 
     def run(self):
         LOGGER.info("Starting webhook dispatcher thread")
         while self.running:
             try:
-                deliveries = lease_deliveries()
+                deliveries = lease_deliveries(
+                    limit=self.batch_size,
+                    connect_timeout=self.connect_timeout,
+                    read_timeout=self.read_timeout,
+                )
                 for delivery in deliveries:
-                    dispatch_webhook(delivery)
+                    dispatch_webhook(
+                        delivery,
+                        connect_timeout=self.connect_timeout,
+                        read_timeout=self.read_timeout,
+                        max_response_bytes=self.max_response_bytes,
+                    )
                 
                 if not deliveries:
                     time.sleep(self.poll_interval)
