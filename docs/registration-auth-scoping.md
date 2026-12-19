@@ -9,11 +9,15 @@ scheme is introduced.
 | Legacy unscoped key | `REGISTER_API_KEY` | any `sourceAddress` (unchanged) |
 | Owner-scoped key | `REGISTER_SCOPED_KEYS` | only proofs whose `sourceAddress` is its owner |
 
-`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>` entries, comma separated.
-Only the SHA-256 **digest** of each token is configured, so a leaked
-environment does not yield a usable credential. `REGISTER_API_KEY_EXPIRES`
-expires every registration credential. With nothing configured the endpoint is
-open, as before.
+`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>[:<iso8601-not-after>]`
+entries, comma separated. Only the SHA-256 **digest** of each token is
+configured, so a leaked environment does not yield a usable credential. An
+optional third field gives a per-entry timezone-aware ISO-8601 UTC/offset
+expiry timestamp so individual owner keys can be retired without rotating
+others; two-field entries remain valid without a per-entry expiry.
+`REGISTER_API_KEY_EXPIRES` still applies globally as an upper bound across
+primary and scoped credentials. With nothing configured the endpoint is open,
+as before.
 
 ## Rules a scoped key is held to
 

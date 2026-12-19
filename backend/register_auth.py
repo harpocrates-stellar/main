@@ -10,7 +10,9 @@ Two kinds of credential can authorize a registration:
 
 Scoped keys are configured as SHA-256 *digests*, never plaintext, so a leaked
 environment dump or config file does not yield a usable credential. The wire
-format is ``<G-address>:<sha256-hex>`` entries separated by commas.
+format is ``<G-address>:<sha256-hex>[:<iso8601-not-after>]`` entries separated
+by commas, where the optional third field sets a timezone-aware ISO-8601
+per-entry expiry timestamp.
 
 Nothing here logs or returns token material, digests, or addresses; failures are
 described by a stable reason code only.
@@ -21,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Final
 
 from strkey import validate_source_address
@@ -46,10 +49,11 @@ REASON_OWNER_CONFLICT: Final[str] = "owner_conflict"
 
 @dataclass(frozen=True)
 class ScopedKey:
-    """One owner-bound credential, stored as a digest."""
+    """One owner-bound credential, stored as a digest with an optional UTC expiry."""
 
     owner: str
     digest: bytes
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -57,10 +61,32 @@ class RegistrationPrincipal:
     """Who is registering. ``owner`` is ``None`` for the legacy unscoped key."""
 
     owner: str | None
+    expires_at: datetime | None = None
 
     @property
     def is_scoped(self) -> bool:
         return self.owner is not None
+
+
+def _parse_entry_expiry(raw_expiry: str, position: int) -> datetime:
+    """Parse an entry's timezone-aware ISO-8601 not-after timestamp as UTC."""
+    text = raw_expiry.strip()
+    if not text:
+        raise RuntimeError(
+            f"REGISTER_SCOPED_KEYS entry {position} has an invalid expiry timestamp"
+        )
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        raise RuntimeError(
+            f"REGISTER_SCOPED_KEYS entry {position} has an invalid expiry timestamp"
+        ) from None
+    if parsed.tzinfo is None:
+        raise RuntimeError(
+            f"REGISTER_SCOPED_KEYS entry {position} expiry must include a timezone"
+        )
+    return parsed.astimezone(timezone.utc)
 
 
 def token_digest(token: str) -> bytes:
@@ -71,8 +97,10 @@ def token_digest(token: str) -> bytes:
 def parse_scoped_keys(raw: str | None) -> tuple[ScopedKey, ...]:
     """Parse ``REGISTER_SCOPED_KEYS``. Fails closed on any malformed entry.
 
-    Errors name the entry *position* only, never its contents, so a bad config
-    value cannot leak into startup logs.
+    Entries accept ``<address>:<sha256-hex>`` or
+    ``<address>:<sha256-hex>:<iso8601-not-after>``. Errors name the entry
+    *position* only, never its contents, so a bad config value cannot leak
+    into startup logs.
     """
     if raw is None or not raw.strip():
         return ()
@@ -84,24 +112,28 @@ def parse_scoped_keys(raw: str | None) -> tuple[ScopedKey, ...]:
     parsed: list[ScopedKey] = []
     seen_digests: set[bytes] = set()
     for position, entry in enumerate(entries, start=1):
-        owner_text, separator, digest_text = entry.partition(":")
+        owner_text, separator, rest = entry.partition(":")
         if not separator:
-            raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} must be <address>:<sha256-hex>")
+            raise RuntimeError(
+                f"REGISTER_SCOPED_KEYS entry {position} must be <address>:<sha256-hex>[:<iso8601-not-after>]"
+            )
         try:
             owner = validate_source_address(owner_text)
         except ValueError as exc:
             raise RuntimeError(
                 f"REGISTER_SCOPED_KEYS entry {position} has an invalid Stellar G-address"
             ) from exc
-        digest_text = digest_text.strip().lower()
+        digest_part, has_expiry, expiry_part = rest.partition(":")
+        digest_text = digest_part.strip().lower()
         if len(digest_text) != _DIGEST_HEX_LEN or any(c not in _HEX_DIGITS for c in digest_text):
             raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} digest must be 64 hex characters")
+        expires_at = _parse_entry_expiry(expiry_part, position) if has_expiry else None
         digest = bytes.fromhex(digest_text)
         if digest in seen_digests:
             # One credential must map to one owner, or ownership is ambiguous.
             raise RuntimeError(f"REGISTER_SCOPED_KEYS entry {position} reuses another entry's digest")
         seen_digests.add(digest)
-        parsed.append(ScopedKey(owner=owner, digest=digest))
+        parsed.append(ScopedKey(owner=owner, digest=digest, expires_at=expires_at))
     return tuple(parsed)
 
 
@@ -123,10 +155,12 @@ def authenticate(
     presented_digest = hashlib.sha256(presented).digest()
 
     matched_owner: str | None = None
+    matched_expires_at: datetime | None = None
     scoped_match = False
     for entry in scoped_keys:
         if hmac.compare_digest(presented_digest, entry.digest):
             matched_owner = entry.owner
+            matched_expires_at = entry.expires_at
             scoped_match = True
 
     legacy_match = False
@@ -134,7 +168,7 @@ def authenticate(
         legacy_match = hmac.compare_digest(presented, legacy_key.encode("utf-8"))
 
     if scoped_match:
-        return RegistrationPrincipal(owner=matched_owner)
+        return RegistrationPrincipal(owner=matched_owner, expires_at=matched_expires_at)
     if legacy_match:
         return RegistrationPrincipal(owner=None)
     return None
