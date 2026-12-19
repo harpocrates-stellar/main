@@ -253,6 +253,12 @@ def _metadata(source: Path) -> dict:
 
 
 class EmbedFrameCallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Embeds run in the shared stego pool; start from fresh children so a
+        # pool forked while another test patched ``stego`` is not reused.
+        stego._reset_stego_pool()
+        self.addCleanup(stego._reset_stego_pool)
+
     def test_callback_receives_every_frame_and_the_total(self) -> None:
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg and ffprobe are required")

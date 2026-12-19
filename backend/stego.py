@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
+import queue
 import signal
 import shutil
 import struct
@@ -11,6 +13,7 @@ import threading
 import warnings
 import zlib
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import wait as futures_wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,9 +44,16 @@ BORDER_STRIDE = 2
 DEFAULT_STEGO_MEMORY_LIMIT_BYTES = STEGO_MEMORY_LIMIT_BYTES_DEFAULT
 DEFAULT_STEGO_CPU_LIMIT_SECONDS = STEGO_CPU_LIMIT_SECONDS_DEFAULT
 DEFAULT_STEGO_POOL_MAX_WORKERS = STEGO_POOL_MAX_WORKERS_DEFAULT
+# Bound of the channel that relays per-frame embed progress from a pool child
+# to the caller. When it is full the child coalesces: the update is dropped and
+# a later frame (or the final count returned with the result) supersedes it.
+DEFAULT_STEGO_PROGRESS_QUEUE_SIZE = max(1, int(os.getenv("STEGO_PROGRESS_QUEUE_SIZE", "64")))
+_PROGRESS_POLL_SECONDS = 0.05
 
 _STEGO_POOL: ProcessPoolExecutor | None = None
 _STEGO_POOL_LOCK = threading.Lock()
+_PROGRESS_MANAGER: Any = None
+_PROGRESS_MANAGER_LOCK = threading.Lock()
 
 
 def configure_stego_limits(
@@ -74,6 +84,13 @@ class StegoLimitExceededError(StegoError):
 
 
 def _init_stego_worker(memory_limit_bytes: int, cpu_limit_seconds: int) -> None:
+    # A forked child inherits the parent's Python SIGTERM handler (the job
+    # worker installs one for graceful shutdown). Restore the default so the
+    # executor can terminate the children of a broken pool.
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    except (ValueError, OSError):
+        pass
     if os.name == "nt":
         warnings.warn(
             "resource.setrlimit are not supported on Windows; stego worker running without OS-level rlimits",
@@ -124,6 +141,27 @@ def _reset_stego_pool() -> None:
         _STEGO_POOL = None
     if pool is not None:
         pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_progress_manager() -> Any:
+    """Return the shared manager that hosts the bounded progress queues."""
+    global _PROGRESS_MANAGER
+    with _PROGRESS_MANAGER_LOCK:
+        if _PROGRESS_MANAGER is None:
+            _PROGRESS_MANAGER = multiprocessing.Manager()
+        return _PROGRESS_MANAGER
+
+
+def _reset_progress_manager() -> None:
+    global _PROGRESS_MANAGER
+    with _PROGRESS_MANAGER_LOCK:
+        manager = _PROGRESS_MANAGER
+        _PROGRESS_MANAGER = None
+    if manager is not None:
+        try:
+            manager.shutdown()
+        except (OSError, EOFError):
+            pass  # already gone
 
 
 @dataclass(frozen=True)
@@ -232,6 +270,109 @@ def _extract_metadata_process(source_path: str) -> dict[str, Any] | None:
         _close_process(process)
 
 
+def _embed_metadata_with_progress_channel(
+    source_path: str,
+    output_path: str,
+    metadata: dict[str, Any],
+    progress_queue: Any,
+) -> tuple[int, int | None] | None:
+    """Pool-child entry point: embed and relay progress without ever blocking.
+
+    Each frame's ``(frames_done, frames_total)`` is offered to the bounded
+    ``progress_queue`` with ``put_nowait``. A full queue (or a lost channel)
+    drops the update; the parent never needs every frame because a newer count
+    supersedes an older one. The last count is returned with the result so the
+    parent can still report the final frame when its update was dropped.
+    """
+    last: tuple[int, int | None] | None = None
+    channel_open = True
+
+    def relay(frames_done: int, frames_total: int | None) -> None:
+        nonlocal last, channel_open
+        last = (frames_done, frames_total)
+        if not channel_open:
+            return
+        try:
+            progress_queue.put_nowait(last)
+        except queue.Full:
+            pass
+        except (OSError, EOFError):
+            channel_open = False
+
+    _embed_metadata_process(source_path, output_path, metadata, progress_callback=relay)
+    return last
+
+
+def _run_embed_with_progress(
+    pool: ProcessPoolExecutor,
+    source_path: str,
+    output_path: str,
+    metadata: dict[str, Any],
+    progress_callback: Callable[[int, int | None], None],
+) -> None:
+    """Run the embed in ``pool`` and call ``progress_callback`` in this process.
+
+    Updates are delivered in order and only when ``frames_done`` grows, so a
+    dropped or duplicated update never moves progress backwards. Every update is
+    delivered before this returns, so none can arrive after the job moved on.
+    """
+    try:
+        progress_queue = _get_progress_manager().Queue(maxsize=DEFAULT_STEGO_PROGRESS_QUEUE_SIZE)
+    except (OSError, EOFError):
+        # The manager process went away; start a fresh one once.
+        _reset_progress_manager()
+        progress_queue = _get_progress_manager().Queue(maxsize=DEFAULT_STEGO_PROGRESS_QUEUE_SIZE)
+    delivered = 0
+    callback_error: BaseException | None = None
+
+    def deliver(update: tuple[int, int | None]) -> None:
+        nonlocal delivered, callback_error
+        frames_done, frames_total = update
+        if callback_error is not None or frames_done <= delivered:
+            return
+        delivered = frames_done
+        try:
+            progress_callback(frames_done, frames_total)
+        except Exception as exc:  # noqa: BLE001 - raised once the child has stopped writing
+            callback_error = exc
+
+    channel_open = True
+
+    def drain(timeout: float | None) -> bool:
+        nonlocal channel_open
+        if not channel_open:
+            return False
+        try:
+            update = progress_queue.get(timeout=timeout) if timeout else progress_queue.get_nowait()
+        except queue.Empty:
+            return False
+        except (OSError, EOFError):
+            channel_open = False  # lost the channel: wait for the result only
+            return False
+        deliver(update)
+        return True
+
+    future = pool.submit(
+        _embed_metadata_with_progress_channel,
+        source_path,
+        output_path,
+        metadata,
+        progress_queue,
+    )
+    while not future.done():
+        if channel_open:
+            drain(_PROGRESS_POLL_SECONDS)
+        else:
+            futures_wait([future])
+    while drain(None):
+        pass
+    final = future.result()
+    if final is not None:
+        deliver(final)
+    if callback_error is not None:
+        raise callback_error
+
+
 @traced("media.embed", attributes={"media.operation": "embed"})
 def embed_metadata(
     source_path: Path | str,
@@ -242,25 +383,31 @@ def embed_metadata(
     memory_limit_bytes: int | None = None,
     cpu_limit_seconds: int | None = None,
 ) -> None:
-    if progress_callback is not None:
-        _embed_metadata_process(
-            str(source_path),
-            str(output_path),
-            metadata,
-            progress_callback=progress_callback,
-        )
-        return
+    """Embed ``metadata`` in the isolated, resource-limited stego pool.
+
+    With ``progress_callback``, frame progress is relayed from the pool child
+    through a bounded queue and the callback runs in the calling process.
+    """
     pool = _get_stego_pool(
         memory_limit_bytes=memory_limit_bytes,
         cpu_limit_seconds=cpu_limit_seconds,
     )
-    future = pool.submit(
-        _embed_metadata_process,
-        str(source_path),
-        str(output_path),
-        metadata,
-    )
     try:
+        if progress_callback is not None:
+            _run_embed_with_progress(
+                pool,
+                str(source_path),
+                str(output_path),
+                metadata,
+                progress_callback,
+            )
+            return
+        future = pool.submit(
+            _embed_metadata_process,
+            str(source_path),
+            str(output_path),
+            metadata,
+        )
         future.result()
     except BrokenProcessPool as exc:
         _reset_stego_pool()
