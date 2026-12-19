@@ -11,7 +11,9 @@ from fetch_external import FetchResult
 from webhook import (
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
+    RETRY_JITTER_FRACTION,
     compute_lease_duration,
+    compute_retry_delay,
     dispatch_webhook,
     lease_deliveries,
     queue_webhook_deliveries,
@@ -406,3 +408,97 @@ def test_update_delivery_status_rejects_missing_lease_token(bad_token):
 
     assert updated is False
     cursor.execute.assert_not_called()
+
+
+def test_compute_retry_delay_applies_bounded_jitter():
+    assert RETRY_JITTER_FRACTION == pytest.approx(0.2)
+    assert compute_retry_delay(0, random_func=lambda: 0.0) == pytest.approx(8.0)
+    assert compute_retry_delay(0, random_func=lambda: 0.5) == pytest.approx(10.0)
+    assert compute_retry_delay(0, random_func=lambda: 1.0) == pytest.approx(12.0)
+
+    # Distinct random draws break lockstep retries for the same attempt
+    d1 = compute_retry_delay(1, random_func=lambda: 0.1)
+    d2 = compute_retry_delay(1, random_func=lambda: 0.9)
+    assert d1 != d2
+    assert 48.0 <= d1 <= 72.0
+    assert 48.0 <= d2 <= 72.0
+
+
+def test_compute_retry_delay_preserves_maximum_delay_cap():
+    max_delay = float(RETRY_BACKOFF_SECONDS[-1])
+    # Final backoff entry (86400s) must never exceed max_delay even at sample=1.0
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 1.0) == pytest.approx(max_delay)
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) + 5, random_func=lambda: 1.0) == pytest.approx(max_delay)
+    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 0.0) == pytest.approx(
+        max_delay * (1.0 - RETRY_JITTER_FRACTION)
+    )
+
+
+def test_compute_retry_delay_zero_jitter_matches_base_schedule():
+    def _fail_rng():
+        raise AssertionError("random_func should not be called when jitter_fraction is 0")
+
+    for idx, base in enumerate(RETRY_BACKOFF_SECONDS):
+        assert compute_retry_delay(idx, jitter_fraction=0.0, random_func=_fail_rng) == pytest.approx(float(base))
+
+
+def test_compute_retry_delay_clamps_out_of_range_random_samples():
+    assert compute_retry_delay(0, random_func=lambda: -0.5) == pytest.approx(8.0)
+    assert compute_retry_delay(0, random_func=lambda: 1.5) == pytest.approx(12.0)
+
+
+@pytest.mark.parametrize("bad_jitter", [-0.1, 1.1, float("nan"), float("inf"), True])
+def test_compute_retry_delay_rejects_invalid_jitter_fraction(bad_jitter):
+    with pytest.raises(ValueError, match="jitter_fraction"):
+        compute_retry_delay(0, jitter_fraction=bad_jitter, random_func=lambda: 0.5)
+
+
+@pytest.mark.parametrize("bad_sample", [float("nan"), float("inf"), float("-inf")])
+def test_compute_retry_delay_rejects_non_finite_random_sample(bad_sample):
+    with pytest.raises(ValueError, match="random_func"):
+        compute_retry_delay(0, random_func=lambda: bad_sample)
+
+
+def test_update_delivery_status_uses_jittered_delay_and_preserves_dead_letter():
+    connection, cursor, context = _queue_connection(None)
+    cursor.rowcount = 1
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(
+            11,
+            False,
+            500,
+            0,
+            lease_token="tok-1",
+            random_func=lambda: 0.0,
+        )
+
+    assert updated is True
+    _sql, params = cursor.execute.call_args.args
+    status, new_retry_count, next_retry_at, status_code, now, delivery_id, lease_token = params
+    assert status == "failed"
+    assert new_retry_count == 1
+    assert status_code == 500
+    assert (next_retry_at - now).total_seconds() == pytest.approx(8.0)
+    assert (delivery_id, lease_token) == (11, "tok-1")
+
+    # Dead-letter threshold remains unchanged at MAX_RETRIES
+    cursor.reset_mock()
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(
+            11,
+            False,
+            500,
+            MAX_RETRIES,
+            lease_token="tok-2",
+            random_func=lambda: 0.5,
+        )
+
+    assert updated is True
+    _sql, params = cursor.execute.call_args.args
+    status, new_retry_count, next_retry_at, _status_code, now, _delivery_id, _lease_token = params
+    assert status == "dead_letter"
+    assert new_retry_count == MAX_RETRIES
+    assert next_retry_at == now
