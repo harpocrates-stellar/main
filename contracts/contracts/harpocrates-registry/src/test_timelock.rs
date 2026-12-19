@@ -710,3 +710,45 @@ fn test_list_timelock_proposals_budget_full_page() {
         "Memory cost should be well within bounds: {mem}"
     );
 }
+
+
+#[test]
+fn timelocked_proof_ttl_rejects_invalid_values_at_proposal() {
+    let (env, admin) = setup_env();
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
+    let target = Address::generate(&env);
+
+    for invalid_ttl in [0, MAX_PROOF_TTL_SECS + 1] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.propose_timelocked_action(
+                &admin,
+                &(ProposalAction::SetProofTtl as u32),
+                &target,
+                &ttl_payload(&env, invalid_ttl),
+            );
+        }));
+        assert!(result.is_err(), "invalid proof TTL {invalid_ttl} must fail");
+        assert_eq!(client.get_timelock_proposal_count(), 0);
+    }
+}
+
+#[test]
+fn timelocked_proof_ttl_accepts_maximum_value() {
+    let (env, admin) = setup_env();
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
+    let target = Address::generate(&env);
+    let proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetProofTtl as u32),
+        &target,
+        &ttl_payload(&env, MAX_PROOF_TTL_SECS),
+    );
+    advance_time(&env, DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1);
+    let executor = Address::generate(&env);
+    client.execute_timelocked_proposal(&executor, &proposal_id);
+    assert_eq!(client.get_proof_ttl(), MAX_PROOF_TTL_SECS);
+}
