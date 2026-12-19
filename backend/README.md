@@ -52,6 +52,12 @@ the hash recomputed now. Recompute it from the lowercased statement.
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.
 
+During extraction, `_extract_metadata_process` streams frames incrementally
+without retaining decoded frame arrays in memory and caps the number of scanned
+frames at `MAX_EXTRACT_SCAN_FRAMES` (`240`). Videos that exceed the scan frame
+cap without yielding metadata fail with `StegoLimitExceededError` (`413
+STEGO_LIMIT_EXCEEDED`).
+
 ## Receipt Signing-Key History
 
 `GET /api/receipts/signing-keys` returns the public receipt signing-key history

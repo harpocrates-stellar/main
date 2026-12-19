@@ -38,6 +38,14 @@ from envelope import (
 BORDER_BLOCK = 6
 BORDER_STRIDE = 2
 
+# Maximum decoded frames scanned during stego metadata extraction before
+# aborting with StegoLimitExceededError.
+MAX_EXTRACT_SCAN_FRAMES = 240
+
+_ENVELOPE_HEADER_BYTES = 7 + 4 + 32
+_ENVELOPE_HEADER_BITS = _ENVELOPE_HEADER_BYTES * 8
+_MAX_ENVELOPE_BITS = (_ENVELOPE_HEADER_BYTES + MAX_PAYLOAD_BYTES) * 8
+
 DEFAULT_STEGO_MEMORY_LIMIT_BYTES = STEGO_MEMORY_LIMIT_BYTES_DEFAULT
 DEFAULT_STEGO_CPU_LIMIT_SECONDS = STEGO_CPU_LIMIT_SECONDS_DEFAULT
 DEFAULT_STEGO_POOL_MAX_WORKERS = STEGO_POOL_MAX_WORKERS_DEFAULT
@@ -212,21 +220,65 @@ def _extract_metadata_process(source_path: str) -> dict[str, Any] | None:
     process = _start_decode(ffmpeg, source_path, info)
     timer = _kill_after_timeout(process, 60.0)
     frame_size = info.width * info.height * 3
-    frames: list[np.ndarray] = []
+    border_positions = _border_positions(info.width, info.height)
+
+    border_bits: list[int] = []
+    border_possible = True
+    lsb_bits: list[int] = []
+    lsb_possible = True
+    lsb_fallback: dict[str, Any] | None = None
+    frames_scanned = 0
 
     try:
-        for _ in range(info.frame_count or 240):
+        while True:
             raw = process.stdout.read(frame_size)
-            if not raw:
+            if not raw or len(raw) != frame_size:
                 break
-            if len(raw) != frame_size:
-                break
-            frames.append(np.frombuffer(raw, dtype=np.uint8).reshape((info.height, info.width, 3)).copy())
-            border_value = _extract_from_border(frames, info.width, info.height)
-            if border_value is not None:
-                return border_value
+            if frames_scanned >= MAX_EXTRACT_SCAN_FRAMES:
+                if lsb_fallback is not None:
+                    return lsb_fallback
+                raise StegoLimitExceededError(
+                    "Stego metadata extraction exceeded maximum scanned frame limit"
+                )
+            frames_scanned += 1
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape((info.height, info.width, 3))
 
-        return _extract_from_lsb(frames)
+            if border_possible:
+                border_bits.extend(
+                    _extract_border_bits_from_frame(frame, border_positions, info.width, info.height)
+                )
+                border_state, border_total_bits = _progressive_header_state(border_bits)
+                if border_state == "ready" and border_total_bits is not None:
+                    border_value = unpack_envelope(_bits_to_bytes(border_bits[:border_total_bits]))
+                    if border_value is not None:
+                        return border_value
+                    border_possible = False
+                    border_bits.clear()
+                elif border_state == "invalid":
+                    border_possible = False
+                    border_bits.clear()
+
+            if lsb_possible and lsb_fallback is None:
+                _, lsb_total_bits = _progressive_header_state(lsb_bits)
+                bit_limit = lsb_total_bits if lsb_total_bits is not None else _MAX_ENVELOPE_BITS
+                remaining = max(0, bit_limit - len(lsb_bits))
+                if remaining > 0:
+                    flat = frame.reshape(-1)
+                    take = min(remaining, len(flat))
+                    lsb_bits.extend((flat[:take] & 1).tolist())
+                lsb_state, lsb_total_bits = _progressive_header_state(lsb_bits)
+                if lsb_state == "ready" and lsb_total_bits is not None:
+                    lsb_fallback = unpack_envelope(_bits_to_bytes(lsb_bits[:lsb_total_bits]))
+                    lsb_bits.clear()
+                    lsb_possible = False
+                elif lsb_state == "invalid":
+                    lsb_bits.clear()
+                    lsb_possible = False
+
+            if not border_possible and lsb_fallback is not None:
+                return lsb_fallback
+
+        return lsb_fallback
     finally:
         timer.cancel()
         _close_process(process)
@@ -359,15 +411,27 @@ def _embed_lsb_bits(frame: np.ndarray, bits: list[int]) -> None:
     flat[:limit] = (flat[:limit] & np.uint8(0xFE)) | bit_values
 
 
+def _extract_border_bits_from_frame(
+    frame: np.ndarray,
+    positions: list[tuple[int, int]],
+    width: int,
+    height: int,
+) -> list[int]:
+    bits: list[int] = []
+    for y, x in positions:
+        y0 = max(0, y - BORDER_STRIDE)
+        y1 = min(height, y + BORDER_STRIDE + 1)
+        x0 = max(0, x - BORDER_STRIDE)
+        x1 = min(width, x + BORDER_STRIDE + 1)
+        bits.append(1 if int(frame[y0:y1, x0:x1, :].mean()) >= 128 else 0)
+    return bits
+
+
 def _extract_from_border(frames: list[np.ndarray], width: int, height: int) -> dict[str, Any] | None:
+    positions = _border_positions(width, height)
     bits: list[int] = []
     for frame in frames:
-        for y, x in _border_positions(width, height):
-            y0 = max(0, y - BORDER_STRIDE)
-            y1 = min(height, y + BORDER_STRIDE + 1)
-            x0 = max(0, x - BORDER_STRIDE)
-            x1 = min(width, x + BORDER_STRIDE + 1)
-            bits.append(1 if int(frame[y0:y1, x0:x1, :].mean()) >= 128 else 0)
+        bits.extend(_extract_border_bits_from_frame(frame, positions, width, height))
 
     return _unpack_progressive(bits)
 
@@ -382,22 +446,29 @@ def _extract_from_lsb(frames: list[np.ndarray]) -> dict[str, Any] | None:
     return None
 
 
-def _unpack_progressive(bits: list[int]) -> dict[str, Any] | None:
-    header_bits = (7 + 4 + 32) * 8
-    if len(bits) < header_bits:
-        return None
+def _progressive_header_state(bits: list[int]) -> tuple[str, int | None]:
+    if len(bits) < _ENVELOPE_HEADER_BITS:
+        return "need_more", None
 
-    header = _bits_to_bytes(bits[:header_bits])
+    header = _bits_to_bytes(bits[:_ENVELOPE_HEADER_BITS])
     magic = header[:7]
     if magic not in (MAGIC_V1, MAGIC_V2):
-        return None
+        return "invalid", None
 
     size = struct.unpack(">I", header[7:11])[0]
     if size > MAX_PAYLOAD_BYTES:
-        return None
+        return "invalid", None
 
-    total_bits = (7 + 4 + 32 + size) * 8
+    total_bits = (_ENVELOPE_HEADER_BYTES + size) * 8
     if len(bits) < total_bits:
+        return "need_more", total_bits
+
+    return "ready", total_bits
+
+
+def _unpack_progressive(bits: list[int]) -> dict[str, Any] | None:
+    state, total_bits = _progressive_header_state(bits)
+    if state != "ready" or total_bits is None:
         return None
 
     return unpack_envelope(_bits_to_bytes(bits[:total_bits]))
