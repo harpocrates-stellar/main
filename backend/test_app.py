@@ -178,7 +178,30 @@ class AppHardeningTest(unittest.TestCase):
         with patch("app.find_proof_events_by_video", side_effect=RuntimeError("db error")):
             response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": "1" * 64}]})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json["results"][0]["status"], "dependency_failure")
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # error field must be a stable code, never raw exception text
+            self.assertEqual(result["error"], "DEPENDENCY_UNAVAILABLE")
+
+    def test_verify_batch_dependency_error_does_not_leak_exception_text(self) -> None:
+        """Raw exception messages (db hostnames, driver details) must not reach callers."""
+        sensitive_detail = "postgresql://user:secret@db.internal.example.com:5432/prod"
+        with patch(
+            "app.find_proof_events_by_video",
+            side_effect=RuntimeError(sensitive_detail),
+        ):
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": "a" * 64}]},
+            )
+            self.assertEqual(response.status_code, 200)
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # The sensitive connection string must never appear in any part of the response
+            response_text = response.get_data(as_text=True)
+            self.assertNotIn(sensitive_detail, response_text)
+            self.assertNotIn("postgresql://", response_text)
+            self.assertNotIn("db.internal.example.com", response_text)
     def setUp(self) -> None:
         metrics_collector.reset()
         self.client = app_module.app.test_client()
