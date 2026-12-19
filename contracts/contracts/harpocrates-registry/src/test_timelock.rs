@@ -715,7 +715,9 @@ fn test_list_timelock_proposals_budget_full_page() {
 #[test]
 fn timelocked_proof_ttl_rejects_invalid_values_at_proposal() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
     let target = Address::generate(&env);
 
     for invalid_ttl in [0, MAX_PROOF_TTL_SECS + 1] {
@@ -735,7 +737,9 @@ fn timelocked_proof_ttl_rejects_invalid_values_at_proposal() {
 #[test]
 fn timelocked_proof_ttl_accepts_maximum_value() {
     let (env, admin) = setup_env();
-    let client = HarpocratesRegistryClient::new(&env, &env.register(HarpocratesRegistry, ()));
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
     let target = Address::generate(&env);
     let proposal_id = client.propose_timelocked_action(
         &admin,
