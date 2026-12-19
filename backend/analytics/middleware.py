@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import time
 from typing import Any, Callable, Iterable, Optional, Set
 
@@ -70,10 +71,19 @@ class AnalyticsMiddleware:
         return "v1:" + digest[:16]
 
     def build_context_from_environ(self, environ: dict) -> RequestContext:
-        rid = environ.get("HTTP_X_REQUEST_ID")
+        """Build a privacy-safe ``RequestContext`` from a WSGI environ mapping.
+
+        Uses ``HTTP_X_REQUEST_ID`` (or ``harpocrates.request_id`` if set by
+        upstream trace middleware) when present and non-blank. Otherwise
+        generates an opaque fallback ID via ``secrets.token_hex`` without
+        inspecting or hashing ``environ`` (preventing cookies or auth headers
+        from influencing request-ID material), then encodes it with the
+        versioned domain tag format.
+        """
+        raw_rid = environ.get("HTTP_X_REQUEST_ID") or environ.get("harpocrates.request_id")
+        rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
         if not rid:
-            random_hex = hashlib.sha256((str(time.time_ns()) + str(environ)).encode("utf-8")).hexdigest()[:16]
-            rid = "req-v1:" + random_hex
+            rid = "req-v1:" + secrets.token_hex(16)
         request_id_tag = self._versioned_tag(rid)
 
         raw_account = environ.get("HTTP_X_USER_TAG")

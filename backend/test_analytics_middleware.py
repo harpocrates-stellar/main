@@ -433,3 +433,69 @@ class TestContextPrivacy:
         assert ctx.account_id_tag is None
         assert ctx.session_id_tag is None
         assert ctx.method == "GET"
+
+    def test_fallback_request_id_uses_csprng_and_never_hashes_environ(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import analytics.middleware as middleware_mod
+
+        class _NoStrEnviron(dict):
+            def __str__(self) -> str:
+                raise AssertionError("environ must never be stringified for request IDs")
+
+            def __repr__(self) -> str:
+                raise AssertionError("environ must never be repr-formatted for request IDs")
+
+        monkeypatch.setattr(middleware_mod.time, "time_ns", lambda: 1_700_000_000_000_000_000)
+
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+
+        env = _NoStrEnviron(
+            {
+                "PATH_INFO": "/api/v1/verify",
+                "HTTP_COOKIE": "session=super-secret-cookie-value",
+                "HTTP_AUTHORIZATION": "Bearer top-secret-jwt-token",
+            }
+        )
+
+        ctx1 = mw.build_context_from_environ(env)
+        ctx2 = mw.build_context_from_environ(env)
+
+        assert ctx1.request_id_tag is not None
+        assert ctx2.request_id_tag is not None
+        assert ctx1.request_id_tag.startswith("v1:")
+        assert ctx2.request_id_tag.startswith("v1:")
+        assert ctx1.request_id_tag != ctx2.request_id_tag
+
+    def test_fallback_request_id_reuses_trace_middleware_id_and_handles_blank_header(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import analytics.middleware as middleware_mod
+
+        engine = _FakeEngine()
+        mw = _RecordingMiddleware(app=None, engine=engine)
+
+        ctx_from_header = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": "trace-req-123"}
+        )
+        ctx_from_trace = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "harpocrates.request_id": "trace-req-123"}
+        )
+        assert ctx_from_trace.request_id_tag == ctx_from_header.request_id_tag
+        assert ctx_from_trace.request_id_tag is not None
+        assert ctx_from_trace.request_id_tag.startswith("v1:")
+
+        tokens = iter(["aa" * 16, "bb" * 16])
+        monkeypatch.setattr(middleware_mod.secrets, "token_hex", lambda _n: next(tokens))
+
+        ctx_blank_1 = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": "   "}
+        )
+        ctx_blank_2 = mw.build_context_from_environ(
+            {"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": "   "}
+        )
+        assert ctx_blank_1.request_id_tag is not None
+        assert ctx_blank_2.request_id_tag is not None
+        assert ctx_blank_1.request_id_tag.startswith("v1:")
+        assert ctx_blank_1.request_id_tag != ctx_blank_2.request_id_tag
