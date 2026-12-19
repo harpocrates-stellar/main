@@ -34,9 +34,18 @@ from envelope import (
     unpack_envelope,
     canonical_metadata_hash,
 )
+from metadata_errors import (
+    METADATA_INVALID_FIELD,
+    METADATA_OVERSIZED,
+    MetadataError,
+)
 
 BORDER_BLOCK = 6
 BORDER_STRIDE = 2
+
+# Maximum raw pixels (width * height) accepted per probed video frame before
+# any RGB24 frame buffer is allocated (7680x4320 = 8K UHD, ~95 MiB RGB24).
+MAX_VIDEO_FRAME_PIXELS = 7680 * 4320
 
 DEFAULT_STEGO_MEMORY_LIMIT_BYTES = STEGO_MEMORY_LIMIT_BYTES_DEFAULT
 DEFAULT_STEGO_CPU_LIMIT_SECONDS = STEGO_CPU_LIMIT_SECONDS_DEFAULT
@@ -403,6 +412,41 @@ def _unpack_progressive(bits: list[int]) -> dict[str, Any] | None:
     return unpack_envelope(_bits_to_bytes(bits[:total_bits]))
 
 
+def _parse_dimension(raw: Any) -> int:
+    if isinstance(raw, bool):
+        raise MetadataError(METADATA_INVALID_FIELD, "video stream has invalid dimensions")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip(), 10)
+        except ValueError:
+            raise MetadataError(METADATA_INVALID_FIELD, "video stream has invalid dimensions") from None
+    raise MetadataError(METADATA_INVALID_FIELD, "video stream has invalid dimensions")
+
+
+def _validate_video_dimensions(raw_width: Any, raw_height: Any) -> tuple[int, int]:
+    """Validate probed video width/height against ``MAX_VIDEO_FRAME_PIXELS``.
+
+    Raises :class:`MetadataError` with static, privacy-safe messages (never
+    echoing raw container metadata) before any frame buffer is allocated.
+    """
+    width = _parse_dimension(raw_width)
+    height = _parse_dimension(raw_height)
+    if width <= 0 or height <= 0:
+        raise MetadataError(METADATA_INVALID_FIELD, "video stream dimensions must be positive")
+    if (
+        width > MAX_VIDEO_FRAME_PIXELS
+        or height > MAX_VIDEO_FRAME_PIXELS
+        or width * height > MAX_VIDEO_FRAME_PIXELS
+    ):
+        raise MetadataError(
+            METADATA_OVERSIZED,
+            "video frame dimensions exceed the allowed pixel budget",
+        )
+    return width, height
+
+
 def _probe_video(path: Path | str) -> VideoInfo:
     ffprobe = _require("ffprobe")
     try:
@@ -440,10 +484,11 @@ def _probe_video(path: Path | str) -> VideoInfo:
         raise ValueError("uploaded file does not contain a video stream")
 
     stream = streams[0]
+    width, height = _validate_video_dimensions(stream.get("width"), stream.get("height"))
     frames = stream.get("nb_frames")
     return VideoInfo(
-        width=int(stream["width"]),
-        height=int(stream["height"]),
+        width=width,
+        height=height,
         fps=stream.get("r_frame_rate") or "30/1",
         frame_count=int(frames) if str(frames).isdecimal() else None,
     )

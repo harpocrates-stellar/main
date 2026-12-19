@@ -52,6 +52,13 @@ the hash recomputed now. Recompute it from the lowercased statement.
 `POST /api/stego/extract` reads the embedded artifact, hashes the received file,
 and returns extracted Harpocrates metadata when present.
 
+Before allocating any raw RGB24 frame buffer, `_probe_video` validates the
+probed stream dimensions against `MAX_VIDEO_FRAME_PIXELS` (`7680 * 4320` =
+`33,177,600` pixels, ~95 MiB per RGB24 frame). Zero, negative, or malformed
+dimensions raise `MetadataError(METADATA_INVALID_FIELD)` (`400`) and dimensions
+exceeding the pixel budget raise `MetadataError(METADATA_OVERSIZED)` (`413`),
+using static messages that never echo container values.
+
 ## Receipt Signing-Key History
 
 `GET /api/receipts/signing-keys` returns the public receipt signing-key history

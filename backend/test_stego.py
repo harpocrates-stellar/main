@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -10,11 +11,21 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from envelope import canonical_metadata_hash
+from metadata_errors import (
+    METADATA_INVALID_FIELD,
+    METADATA_OVERSIZED,
+    MetadataError,
+    metadata_error_response,
+)
 from metrics import collector as metrics_collector
 from stego import (
+    MAX_VIDEO_FRAME_PIXELS,
     StegoError,
     StegoLimitExceededError,
+    _embed_metadata_process,
+    _extract_metadata_process,
     _init_stego_worker,
+    _probe_video,
     _reset_stego_pool,
     embed_metadata,
     extract_metadata,
@@ -205,6 +216,130 @@ class SteganographyTest(unittest.TestCase):
         payload = response.get_json()
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["error"]["code"], STEGO_LIMIT_EXCEEDED)
+
+    def _mock_ffprobe_result(self, stream: dict) -> MagicMock:
+        completed = MagicMock()
+        completed.stdout = json.dumps({"streams": [stream]})
+        return completed
+
+    def test_probe_video_accepts_dimensions_at_exact_pixel_budget(self) -> None:
+        stream = {
+            "width": 7680,
+            "height": 4320,
+            "r_frame_rate": "30/1",
+            "nb_frames": "10",
+        }
+        self.assertEqual(stream["width"] * stream["height"], MAX_VIDEO_FRAME_PIXELS)
+        with (
+            patch("stego._require", return_value="ffprobe"),
+            patch("stego.subprocess.run", return_value=self._mock_ffprobe_result(stream)),
+        ):
+            info = _probe_video("synthetic.mp4")
+
+        self.assertEqual(info.width, 7680)
+        self.assertEqual(info.height, 4320)
+        self.assertEqual(info.frame_count, 10)
+
+    def test_probe_video_rejects_zero_negative_and_malformed_dimensions_without_echo(self) -> None:
+        secret_container_value = "secret-container-tag-998877"
+        cases = [
+            {"width": 0, "height": 240},
+            {"width": 320, "height": 0},
+            {"width": -320, "height": 240},
+            {"width": 320, "height": -240},
+            {"width": secret_container_value, "height": 240},
+            {"width": None, "height": 240},
+            {"width": True, "height": 240},
+        ]
+        for stream in cases:
+            with self.subTest(stream=stream):
+                with (
+                    patch("stego._require", return_value="ffprobe"),
+                    patch("stego.subprocess.run", return_value=self._mock_ffprobe_result(stream)),
+                ):
+                    with self.assertRaises(MetadataError) as ctx:
+                        _probe_video("synthetic.mp4")
+
+                err = ctx.exception
+                self.assertEqual(err.code, METADATA_INVALID_FIELD)
+                self.assertEqual(err.status, 400)
+                self.assertNotIn(secret_container_value, err.message)
+                self.assertNotIn("-320", err.message)
+                self.assertNotIn("-240", err.message)
+
+    def test_probe_video_rejects_oversized_dimensions_before_frame_allocation(self) -> None:
+        oversized_cases = [
+            {"width": 7681, "height": 4320},
+            {"width": 100_000, "height": 100_000},
+            {"width": MAX_VIDEO_FRAME_PIXELS + 1, "height": 1},
+            {"width": 1, "height": MAX_VIDEO_FRAME_PIXELS + 1},
+        ]
+        for stream in oversized_cases:
+            with self.subTest(stream=stream):
+                with (
+                    patch("stego._require", return_value="ffprobe"),
+                    patch("stego.subprocess.run", return_value=self._mock_ffprobe_result(stream)),
+                    patch("stego._start_decode") as start_decode,
+                    patch("stego._start_encode") as start_encode,
+                ):
+                    with self.assertRaises(MetadataError) as ctx:
+                        _extract_metadata_process("synthetic.mp4")
+
+                    start_decode.assert_not_called()
+                    start_encode.assert_not_called()
+
+                err = ctx.exception
+                self.assertEqual(err.code, METADATA_OVERSIZED)
+                self.assertEqual(err.status, 413)
+                self.assertNotIn(str(stream["width"]), err.message)
+                self.assertNotIn(str(stream["height"]), err.message)
+
+        # Verify embed path also fails before decoding/encoding.
+        with (
+            patch("stego._require", return_value="ffmpeg"),
+            patch(
+                "stego.subprocess.run",
+                return_value=self._mock_ffprobe_result({"width": 100_000, "height": 100_000}),
+            ),
+            patch("stego._start_decode") as start_decode,
+            patch("stego._start_encode") as start_encode,
+        ):
+            with self.assertRaises(MetadataError) as ctx:
+                _embed_metadata_process("synthetic.mp4", "out.mp4", {"protocol": "harpocrates"})
+            start_decode.assert_not_called()
+            start_encode.assert_not_called()
+            self.assertEqual(ctx.exception.code, METADATA_OVERSIZED)
+
+    def test_probe_video_rejection_serializes_through_metadata_error_taxonomy(self) -> None:
+        from flask import Flask
+
+        app = Flask(__name__)
+
+        @app.errorhandler(ValueError)
+        def handle_value_error(error: ValueError):
+            if isinstance(error, MetadataError):
+                return metadata_error_response(error)
+            raise error
+
+        @app.route("/probe-oversized", methods=["POST"])
+        def probe_oversized():
+            with (
+                patch("stego._require", return_value="ffprobe"),
+                patch(
+                    "stego.subprocess.run",
+                    return_value=self._mock_ffprobe_result({"width": 99999, "height": 99999}),
+                ),
+            ):
+                _probe_video("synthetic.mp4")
+            return {"ok": True}
+
+        client = app.test_client()
+        response = client.post("/probe-oversized")
+        self.assertEqual(response.status_code, 413)
+        payload = response.get_json()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], METADATA_OVERSIZED)
+        self.assertNotIn("99999", payload["error"]["message"])
 
 
 if __name__ == "__main__":
