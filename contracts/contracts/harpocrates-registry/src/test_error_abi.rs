@@ -176,6 +176,7 @@ fn canonical_name(err: RegistryError) -> &'static str {
         RegistryError::MissingIntentDigest => "MissingIntentDigest",
         RegistryError::InvalidRoleInvitationExpiry => "InvalidRoleInvitationExpiry",
         RegistryError::RoleInvitationExpired => "RoleInvitationExpired",
+        RegistryError::InvalidProofTtl => "InvalidProofTtl",
     }
 }
 
