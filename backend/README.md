@@ -363,6 +363,9 @@ python manage.py retention --run            # purge expired proof events and upl
 python manage.py retention --run --batch-size 500 --session-limit 1000
 python manage.py reconcile --limit 25       # reconcile pending registration txs (max 50)
 python manage.py projection-reconcile --start-ledger 1000 --end-ledger 1100 --contract-id C... --limit 1000
+python manage.py webhooks list --limit 50   # list dead-lettered webhook deliveries (ids, attempts, last status)
+python manage.py webhooks requeue 42 43 --dry-run  # preview requeuing selected dead-letter deliveries
+python manage.py webhooks requeue 42 43     # requeue selected dead-letter deliveries back to pending
 python manage.py --json drift               # machine-readable JSON output
 ```
 

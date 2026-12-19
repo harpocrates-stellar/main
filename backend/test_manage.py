@@ -264,6 +264,106 @@ def test_projection_reconcile_rejects_range_over_maximum(capsys):
     assert exc.value.code == manage.EXIT_USAGE
 
 
+# --- webhooks dead-letter commands -----------------------------------------
+
+
+@patch("webhook.list_dead_letter_deliveries")
+def test_webhooks_list_prints_safe_fields_only(mock_list, capsys):
+    # Even if an upstream helper ever returned extra sensitive keys, the CLI
+    # must strip them so payloads, secrets, and full URLs never appear.
+    mock_list.return_value = [
+        {
+            "id": 42,
+            "subscription_id": 7,
+            "event_id": 100,
+            "attempts": 6,
+            "retry_count": 5,
+            "last_status_code": 503,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-01T01:00:00+00:00",
+            "url": "https://receiver.example.com/private/hook?key=secret-qs",
+            "secret_key": "whsec_do_not_print_me",
+            "payload": {"proof_id": "sensitive-payload-marker"},
+        }
+    ]
+
+    code, out = run(capsys, "--json", "webhooks", "list", "--limit", "25")
+    assert code == manage.EXIT_OK
+    assert "receiver.example.com" not in out
+    assert "whsec_do_not_print_me" not in out
+    assert "sensitive-payload-marker" not in out
+
+    payload = json.loads(out)
+    assert payload["command"] == "webhooks"
+    assert payload["action"] == "list"
+    assert payload["ok"] is True
+    assert payload["count"] == 1
+    assert payload["deliveries"] == [
+        {
+            "id": 42,
+            "subscription_id": 7,
+            "event_id": 100,
+            "attempts": 6,
+            "retry_count": 5,
+            "last_status_code": 503,
+            "created_at": "2026-12-01T00:00:00+00:00",
+            "updated_at": "2026-12-01T01:00:00+00:00",
+        }
+    ]
+    mock_list.assert_called_once_with(limit=25)
+
+
+@patch("webhook.requeue_dead_letter_deliveries")
+def test_webhooks_requeue_and_dry_run(mock_requeue, capsys):
+    mock_requeue.return_value = {
+        "dry_run": True,
+        "requested_ids": [42, 43],
+        "eligible_ids": [42],
+        "requeued_ids": [],
+        "skipped_ids": [43],
+        "eligible_count": 1,
+        "requeued_count": 0,
+    }
+    code, payload = run_json(capsys, "webhooks", "requeue", "42", "43", "--dry-run")
+    assert code == manage.EXIT_OK
+    assert payload["command"] == "webhooks"
+    assert payload["action"] == "requeue"
+    assert payload["dry_run"] is True
+    assert payload["eligible_ids"] == [42]
+    assert payload["requeued_ids"] == []
+    assert payload["skipped_ids"] == [43]
+    mock_requeue.assert_called_once_with([42, 43], dry_run=True)
+
+    mock_requeue.reset_mock()
+    mock_requeue.return_value = {
+        "dry_run": False,
+        "requested_ids": [42],
+        "eligible_ids": [42],
+        "requeued_ids": [42],
+        "skipped_ids": [],
+        "eligible_count": 1,
+        "requeued_count": 1,
+    }
+    code, payload = run_json(capsys, "webhooks", "requeue", "42")
+    assert code == manage.EXIT_OK
+    assert payload["dry_run"] is False
+    assert payload["requeued_ids"] == [42]
+    mock_requeue.assert_called_once_with([42], dry_run=False)
+
+
+def test_webhooks_cli_validation_errors(capsys):
+    for bad_argv in (
+        ["webhooks", "list", "--limit", "0"],
+        ["webhooks", "list", "--limit", "501"],
+        ["webhooks", "requeue"],
+        ["webhooks", "requeue", "0"],
+        ["webhooks", "requeue", "not-an-id"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            manage.main(bad_argv)
+        assert exc.value.code == manage.EXIT_USAGE
+
+
 # --- configuration, errors, and redaction ----------------------------------
 
 

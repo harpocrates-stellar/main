@@ -9,12 +9,16 @@ import pytest
 
 from fetch_external import FetchResult
 from webhook import (
+    MAX_DEAD_LETTER_LIST_LIMIT,
+    MAX_REQUEUE_IDS,
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
     compute_lease_duration,
     dispatch_webhook,
     lease_deliveries,
+    list_dead_letter_deliveries,
     queue_webhook_deliveries,
+    requeue_dead_letter_deliveries,
     sign_payload,
     update_delivery_status,
     validate_event_types,
@@ -406,3 +410,109 @@ def test_update_delivery_status_rejects_missing_lease_token(bad_token):
 
     assert updated is False
     cursor.execute.assert_not_called()
+
+
+def test_list_dead_letter_deliveries_queries_only_safe_columns():
+    from datetime import datetime, timezone
+
+    connection, cursor, context = _queue_connection(None)
+    cursor.fetchall.return_value = [
+        {
+            "id": 42,
+            "subscription_id": 7,
+            "event_id": 100,
+            "retry_count": 5,
+            "last_response_code": 502,
+            "created_at": datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc),
+            "updated_at": datetime(2026, 12, 1, 1, 0, 0, tzinfo=timezone.utc),
+        }
+    ]
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        rows = list_dead_letter_deliveries(limit=9999)
+
+    assert len(rows) == 1
+    assert rows[0]["id"] == 42
+    assert rows[0]["attempts"] == 6
+    assert rows[0]["retry_count"] == 5
+    assert rows[0]["last_status_code"] == 502
+    assert set(rows[0].keys()) == {
+        "id",
+        "subscription_id",
+        "event_id",
+        "attempts",
+        "retry_count",
+        "last_status_code",
+        "created_at",
+        "updated_at",
+    }
+    sql, params = cursor.execute.call_args.args
+    assert "status = 'dead_letter'" in sql
+    assert "secret_key" not in sql.lower()
+    assert "url" not in sql.lower()
+    assert "payload" not in sql.lower()
+    assert "metadata" not in sql.lower()
+    assert params == (MAX_DEAD_LETTER_LIST_LIMIT,)
+
+
+def test_requeue_dead_letter_deliveries_updates_and_reports_skipped():
+    connection, cursor, context = _queue_connection(None)
+    cursor.fetchall.return_value = [{"id": 10}]
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        report = requeue_dead_letter_deliveries([10, 99, 10], dry_run=False)
+
+    assert report == {
+        "dry_run": False,
+        "requested_ids": [10, 99],
+        "eligible_ids": [10],
+        "requeued_ids": [10],
+        "skipped_ids": [99],
+        "eligible_count": 1,
+        "requeued_count": 1,
+    }
+    sql, params = cursor.execute.call_args.args
+    assert "UPDATE webhook_deliveries" in sql
+    assert "SET status = 'pending'" in sql
+    assert "retry_count = 0" in sql
+    assert "lease_token = NULL" in sql
+    assert "WHERE status = 'dead_letter' AND id = ANY(%s)" in sql
+    assert params[2] == [10, 99]
+    connection.commit.assert_called_once()
+
+
+def test_requeue_dead_letter_deliveries_dry_run_is_read_only():
+    connection, cursor, context = _queue_connection(None)
+    cursor.fetchall.return_value = [{"id": 10}, {"id": 12}]
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        report = requeue_dead_letter_deliveries([10, 11, 12], dry_run=True)
+
+    assert report == {
+        "dry_run": True,
+        "requested_ids": [10, 11, 12],
+        "eligible_ids": [10, 12],
+        "requeued_ids": [],
+        "skipped_ids": [11],
+        "eligible_count": 2,
+        "requeued_count": 0,
+    }
+    sql, params = cursor.execute.call_args.args
+    assert sql.strip().startswith("SELECT id FROM webhook_deliveries")
+    assert "UPDATE" not in sql.upper()
+    assert params == ([10, 11, 12],)
+    connection.commit.assert_not_called()
+
+
+def test_requeue_dead_letter_deliveries_validates_ids():
+    with pytest.raises(ValueError, match="at least one"):
+        requeue_dead_letter_deliveries([])
+    with pytest.raises(ValueError, match="positive integers"):
+        requeue_dead_letter_deliveries([0])
+    with pytest.raises(ValueError, match="positive integers"):
+        requeue_dead_letter_deliveries([True])
+    with pytest.raises(ValueError, match="cannot requeue more than"):
+        requeue_dead_letter_deliveries(list(range(1, MAX_REQUEUE_IDS + 2)))

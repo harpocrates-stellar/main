@@ -38,6 +38,8 @@ _DEFAULT_LEASE_BUFFER_SECONDS: float = 15.0
 
 MAX_RETRIES = 5
 RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400] # 10s, 1m, 5m, 1h, 1d
+MAX_DEAD_LETTER_LIST_LIMIT = 500
+MAX_REQUEUE_IDS = 500
 
 
 # Fixed allow-list of event types a subscription may filter on.
@@ -270,6 +272,125 @@ def update_delivery_status(
             delivery_id,
         )
     return updated
+
+
+def list_dead_letter_deliveries(limit: int = 50) -> List[dict[str, Any]]:
+    """List dead-lettered webhook deliveries without loading URLs, secrets, or payloads."""
+    if not database_url():
+        return []
+    bounded_limit = max(1, min(int(limit), MAX_DEAD_LETTER_LIST_LIMIT))
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, subscription_id, event_id, retry_count,
+                       last_response_code, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE status = 'dead_letter'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+                """,
+                (bounded_limit,),
+            )
+            rows = cur.fetchall()
+    results: List[dict[str, Any]] = []
+    for row in rows:
+        retry_count = int(row["retry_count"] or 0)
+        created_at = row.get("created_at")
+        updated_at = row.get("updated_at")
+        results.append(
+            {
+                "id": int(row["id"]),
+                "subscription_id": int(row["subscription_id"]),
+                "event_id": int(row["event_id"]),
+                "attempts": retry_count + 1,
+                "retry_count": retry_count,
+                "last_status_code": row["last_response_code"],
+                "created_at": created_at.isoformat() if created_at else None,
+                "updated_at": updated_at.isoformat() if updated_at else None,
+            }
+        )
+    return results
+
+
+def requeue_dead_letter_deliveries(
+    delivery_ids: List[int],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Requeue selected dead-lettered webhook deliveries back to ``pending``.
+
+    When ``dry_run`` is ``True``, checks which requested IDs are currently in
+    ``dead_letter`` status without modifying the database.
+    """
+    if not delivery_ids:
+        raise ValueError("at least one delivery id is required")
+    unique_ids: List[int] = []
+    seen: set[int] = set()
+    for raw_id in delivery_ids:
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 1:
+            raise ValueError("delivery ids must be positive integers")
+        if raw_id not in seen:
+            seen.add(raw_id)
+            unique_ids.append(raw_id)
+    if len(unique_ids) > MAX_REQUEUE_IDS:
+        raise ValueError(f"cannot requeue more than {MAX_REQUEUE_IDS} deliveries at once")
+
+    if not database_url():
+        return {
+            "dry_run": dry_run,
+            "requested_ids": unique_ids,
+            "eligible_ids": [],
+            "requeued_ids": [],
+            "skipped_ids": unique_ids,
+            "eligible_count": 0,
+            "requeued_count": 0,
+        }
+
+    now = datetime.now(timezone.utc)
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if dry_run:
+                cur.execute(
+                    """
+                    SELECT id FROM webhook_deliveries
+                    WHERE status = 'dead_letter' AND id = ANY(%s)
+                    ORDER BY id ASC
+                    """,
+                    (unique_ids,),
+                )
+                eligible_ids = [int(row["id"]) for row in cur.fetchall()]
+                requeued_ids: List[int] = []
+            else:
+                cur.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = 'pending',
+                        retry_count = 0,
+                        next_retry_at = %s,
+                        lease_expires_at = NULL,
+                        lease_token = NULL,
+                        updated_at = %s
+                    WHERE status = 'dead_letter' AND id = ANY(%s)
+                    RETURNING id
+                    """,
+                    (now, now, unique_ids),
+                )
+                requeued_ids = sorted(int(row["id"]) for row in cur.fetchall())
+                eligible_ids = list(requeued_ids)
+                conn.commit()
+
+    eligible_set = set(eligible_ids)
+    skipped_ids = [delivery_id for delivery_id in unique_ids if delivery_id not in eligible_set]
+    return {
+        "dry_run": dry_run,
+        "requested_ids": unique_ids,
+        "eligible_ids": eligible_ids,
+        "requeued_ids": requeued_ids,
+        "skipped_ids": skipped_ids,
+        "eligible_count": len(eligible_ids),
+        "requeued_count": len(requeued_ids),
+    }
 
 
 def sign_payload(payload_bytes: bytes, secret: str, timestamp: int) -> str:

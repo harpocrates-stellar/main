@@ -6,6 +6,8 @@ Usage (run from ``backend/`` with ``DATABASE_URL`` set)::
     python manage.py [--json] drift
     python manage.py [--json] retention (--dry-run | --run) [--batch-size N]
     python manage.py [--json] reconcile [--limit N]
+    python manage.py [--json] webhooks list [--limit N]
+    python manage.py [--json] webhooks requeue ID [ID ...] [--dry-run]
 
 Exit codes:
 
@@ -239,6 +241,49 @@ def _cmd_projection_reconcile(args: argparse.Namespace) -> tuple[int, dict[str, 
     }
 
 
+_SAFE_WEBHOOK_DELIVERY_FIELDS = (
+    "id",
+    "subscription_id",
+    "event_id",
+    "attempts",
+    "retry_count",
+    "last_status_code",
+    "created_at",
+    "updated_at",
+)
+
+
+def _cmd_webhooks_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    import webhook
+
+    raw_deliveries = webhook.list_dead_letter_deliveries(limit=args.limit)
+    # Explicitly project only privacy-safe metadata fields so payloads,
+    # secrets, and full webhook URLs can never be printed.
+    deliveries = [
+        {field: item.get(field) for field in _SAFE_WEBHOOK_DELIVERY_FIELDS}
+        for item in raw_deliveries
+    ]
+    return EXIT_OK, {
+        "command": "webhooks",
+        "action": "list",
+        "ok": True,
+        "count": len(deliveries),
+        "deliveries": deliveries,
+    }
+
+
+def _cmd_webhooks_requeue(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    import webhook
+
+    report = webhook.requeue_dead_letter_deliveries(args.ids, dry_run=args.dry_run)
+    return EXIT_OK, {
+        "command": "webhooks",
+        "action": "requeue",
+        "ok": True,
+        **report,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="manage.py",
@@ -326,6 +371,41 @@ def build_parser() -> argparse.ArgumentParser:
     rebuild.add_argument("--limit", type=_positive_int, default=1000)
     rebuild.set_defaults(handler=_cmd_rebuild_index)
 
+    webhooks = sub.add_parser(
+        "webhooks",
+        help="inspect and requeue dead-lettered webhook deliveries",
+    )
+    webhooks_sub = webhooks.add_subparsers(dest="webhooks_action", required=True)
+
+    webhooks_list = webhooks_sub.add_parser(
+        "list",
+        help="list dead-lettered webhook deliveries (ids, attempts, last status code)",
+    )
+    webhooks_list.add_argument(
+        "--limit",
+        type=_bounded_positive_int(500),
+        default=50,
+        help="maximum dead-letter deliveries to list (default: 50, maximum: 500)",
+    )
+    webhooks_list.set_defaults(handler=_cmd_webhooks_list)
+
+    webhooks_requeue = webhooks_sub.add_parser(
+        "requeue",
+        help="requeue selected dead-lettered webhook delivery ids",
+    )
+    webhooks_requeue.add_argument(
+        "ids",
+        nargs="+",
+        type=_positive_int,
+        help="one or more dead-lettered webhook delivery ids to requeue",
+    )
+    webhooks_requeue.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report which ids are dead-lettered without modifying the database",
+    )
+    webhooks_requeue.set_defaults(handler=_cmd_webhooks_requeue)
+
     return parser
 
 
@@ -369,6 +449,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--end-ledger must be greater than or equal to --start-ledger")
         if args.end_ledger - args.start_ledger + 1 > MAX_LEDGER_RANGE:
             parser.error(f"ledger range must not exceed {MAX_LEDGER_RANGE} ledgers")
+    if args.command == "webhooks" and getattr(args, "webhooks_action", None) == "requeue":
+        from webhook import MAX_REQUEUE_IDS
+
+        if len(set(args.ids)) > MAX_REQUEUE_IDS:
+            parser.error(f"cannot requeue more than {MAX_REQUEUE_IDS} unique delivery ids at once")
     write = sys.stdout.write
 
     if not os.getenv("DATABASE_URL"):

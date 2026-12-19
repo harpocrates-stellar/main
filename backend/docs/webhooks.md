@@ -250,3 +250,18 @@ exhausts the schedule is marked `dead_letter` and is not selected again. The
 last HTTP response code is recorded when one was received; transport failures
 may leave it empty. Every retry reuses the same payload but gets a new
 timestamp and signature.
+
+## Inspecting and requeuing dead-lettered deliveries
+
+Operators can inspect and requeue dead-lettered deliveries from `backend/` using
+`manage.py` (with `DATABASE_URL` configured):
+
+```sh
+python manage.py webhooks list --limit 50
+python manage.py webhooks requeue 42 43 --dry-run
+python manage.py webhooks requeue 42 43
+```
+
+Output reports only delivery metadata (`id`, `subscription_id`, `event_id`,
+`attempts`, `retry_count`, `last_status_code`, timestamps) and requeue counts;
+payloads, signing secrets, and full destination URLs are never printed.
