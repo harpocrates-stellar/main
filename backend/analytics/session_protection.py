@@ -139,6 +139,13 @@ class SessionReplayGuard:
         now_epoch: Optional[float] = None,
         context_hint: Optional[str] = None,
     ) -> str:
+        """Validate a nonce and optional session state, recording only on acceptance.
+
+        Session length, replay-window expiration, and per-session event count
+        checks run before any nonce is persisted or evicted, so an event
+        rejected for session reasons never consumes its nonce and can be
+        retried cleanly without being misreported as a duplicate.
+        """
         if not isinstance(nonce, str) or len(nonce) == 0:
             return SessionReplayOutcome.INVALID_NONCE
         if len(nonce) > self.max_nonce_length:
@@ -159,6 +166,14 @@ class SessionReplayGuard:
                 session_len = len(session_tag.encode("utf-8"))
                 if session_len > self.max_nonce_length * 2:
                     return SessionReplayOutcome.SESSION_TOO_LONG
+                if session_tag in self._session_timestamps:
+                    age = now - self._session_timestamps[session_tag]
+                    if age > self.max_replay_window:
+                        return SessionReplayOutcome.EXPIRED
+                    if self._session_counts.get(session_tag, 0) >= self.max_session_events:
+                        return SessionReplayOutcome.SESSION_TOO_LONG
+                elif self.max_session_events <= 0:
+                    return SessionReplayOutcome.SESSION_TOO_LONG
                 self._evict_session_overflow(session_tag)
             if len(self._nonces) >= self.max_nonces:
                 return SessionReplayOutcome.STORAGE_FULL
@@ -173,13 +188,7 @@ class SessionReplayGuard:
                 if session_tag not in self._session_timestamps:
                     self._session_timestamps[session_tag] = now
                     self._session_counts[session_tag] = 0
-                age = now - self._session_timestamps[session_tag]
-                if age > self.max_replay_window:
-                    return SessionReplayOutcome.EXPIRED
-                count = self._session_counts[session_tag] + 1
-                self._session_counts[session_tag] = count
-                if count > self.max_session_events:
-                    return SessionReplayOutcome.SESSION_TOO_LONG
+                self._session_counts[session_tag] += 1
             return SessionReplayOutcome.NEW
 
     def is_valid_outcome(self, outcome: str | str) -> bool:
