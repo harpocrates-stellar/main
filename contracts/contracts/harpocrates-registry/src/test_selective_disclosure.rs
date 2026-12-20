@@ -1,3 +1,4 @@
+
 #![cfg(test)]
 
 use super::*;
@@ -79,6 +80,54 @@ fn setup_env() -> (Env, HarpocratesRegistryClient<'static>, Address) {
     client.init(&admin);
     client.set_verifier(&admin, &verifier_id);
     (env, client, admin)
+}
+
+#[test]
+fn test_parse_selective_disclosure_inputs_accepts_valid_layout() {
+    let env = Env::default();
+
+    let schema_hash = bytes32(&env, 0x01);
+    let namespace = bytes32(&env, 0x02);
+    let credential_root = bytes32(&env, 0x03);
+    let nullifier = bytes32(&env, 0x04);
+    let evidence_digest = bytes32(&env, 0x05);
+
+    let inputs = make_selective_disclosure_inputs(
+        &env,
+        &schema_hash,
+        &namespace,
+        7,
+        &credential_root,
+        &nullifier,
+        &evidence_digest,
+        9,
+    );
+
+    let parsed = parse_selective_disclosure_inputs(&env, &inputs)
+        .expect("352-byte selective-disclosure layout should parse");
+
+    assert_eq!(parsed.schema_hash, schema_hash);
+    assert_eq!(parsed.issuer_namespace, namespace);
+    assert_eq!(parsed.schema_version, 7);
+    assert_eq!(parsed.credential_root, credential_root);
+    assert_eq!(parsed.nullifier, nullifier);
+    assert_eq!(parsed.evidence_digest, evidence_digest);
+    assert_eq!(parsed.circuit_version, 9);
+}
+
+#[test]
+fn test_parse_selective_disclosure_inputs_rejects_invalid_lengths() {
+    let env = Env::default();
+
+    for length in [0usize, 1, 351, 353, 704] {
+        let data = vec![0u8; length];
+        let inputs = Bytes::from_slice(&env, &data);
+
+        assert!(
+            parse_selective_disclosure_inputs(&env, &inputs).is_none(),
+            "parser should reject input length {length}"
+        );
+    }
 }
 
 #[test]
