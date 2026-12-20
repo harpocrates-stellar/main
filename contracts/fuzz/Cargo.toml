@@ -1,10 +1,23 @@
+
 [package]
 name = "contracts-fuzz"
 version = "0.1.0"
 edition = "2021"
 
+[package.metadata]
+cargo-fuzz = true
+
 [dependencies]
-harpocrates-registry = { path = "../harpocrates-registry" }
+libfuzzer-sys = "0.4"
+harpocrates-registry = { path = "../harpocrates-registry", features = ["fuzzing"] }
+soroban-sdk = { workspace = true }
 
 [dev-dependencies]
 cargo-fuzz = "0.11"
+
+[[bin]]
+name = "parse_selective_disclosure_inputs"
+path = "fuzz_targets/parse_selective_disclosure_inputs.rs"
+test = false
+doc = false
+bench = false
