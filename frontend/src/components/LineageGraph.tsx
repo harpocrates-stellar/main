@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import type { LineageNode, LineageGraph, VirtualizationConfig } from '../types/lineage';
+import type { LineageNode, LineageGraph as LineageGraphData, VirtualizationConfig } from '../types/lineage';
 import { VirtualizedList } from '../lib/virtualized-list';
 
 interface LineageGraphProps {
-  graph: LineageGraph;
+  graph: LineageGraphData;
   config?: Partial<VirtualizationConfig>;
   onNodeClick?: (nodeId: string) => void;
   className?: string;

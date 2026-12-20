@@ -24,9 +24,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence, TextIO
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LOCK = REPO_ROOT / "zk" / "toolchain.lock.json"
@@ -56,28 +57,6 @@ EXIT_FATAL = 3
 # EXIT_DIGEST_DRIFT: toolchain version or artifact digest drifted from the lock/manifest.
 EXIT_MISSING_TOOL = 4
 EXIT_DIGEST_DRIFT_CODE = 5
-# Aliases matching the documented names used by callers and tests.
-EXIT_COMPILE_FAILURE = EXIT_FATAL
-EXIT_DIGEST_DRIFT = EXIT_DIGEST_DRIFT_CODE
-
-_KIND_BY_EXIT_CODE = {
-    EXIT_OK: "ok",
-    EXIT_USAGE: "usage",
-    EXIT_FATAL: "compile_failure",
-    EXIT_MISSING_TOOL: "missing_tool",
-    EXIT_DIGEST_DRIFT_CODE: "digest_drift",
-}
-
-
-def error_to_json(exc: BaseException) -> str:
-    """Serialise a ``BuildError`` (or any fatal error) without environment values."""
-    exit_code = getattr(exc, "exit_code", EXIT_FATAL)
-    payload = {
-        "kind": _KIND_BY_EXIT_CODE.get(exit_code, "compile_failure"),
-        "exitCode": exit_code,
-        "message": _scrub_message(getattr(exc, "args", [str(exc)])[0] if getattr(exc, "args", None) else str(exc)),
-    }
-    return json.dumps(payload, sort_keys=True)
 
 HERMETIC_ENV = {
     "SOURCE_DATE_EPOCH": "0",
@@ -88,20 +67,6 @@ HERMETIC_ENV = {
     "RUST_BACKTRACE": "0",
     "PYTHONHASHSEED": "0",
 }
-
-
-_SENSITIVE_MESSAGE_RE = re.compile(
-    r"secret|credential|password|passwd|token|api[_-]?key|private|bearer|authorization",
-    re.IGNORECASE,
-)
-
-
-def _scrub_message(text: str) -> str:
-    """Return a client-safe message: strip env assignments and sensitive text."""
-    text = re.sub(r"\b[A-Z][A-Z0-9_]{2,}=", "<redacted-env>", text)
-    if _SENSITIVE_MESSAGE_RE.search(text):
-        return "<redacted>"
-    return text
 
 
 class BuildError(RuntimeError):
@@ -484,9 +449,124 @@ def run_two_build_comparison(
             signal("run.failed", detail="builds are not reproducible")
             return compare_status
 
-        shutil.copyfile(second_manifest, manifest_path)
+        publish_manifest_file(
+            second_manifest,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+        )
         signal("run.ok", detail="reproducible; manifest written")
         return EXIT_OK
+
+
+@contextmanager
+def _staged_manifest_path(manifest_path: Path) -> Iterator[Path]:
+    """Yield a staging path on the target's filesystem for atomic replacement."""
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(
+        tempfile.mkdtemp(prefix=f".{manifest_path.name}.", dir=str(manifest_path.parent))
+    )
+    try:
+        yield staging_dir / manifest_path.name
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _display_path(path: Path, repo_root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(repo_root.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def promote_staged_manifest(
+    staged: Path,
+    manifest_path: Path,
+    lock_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Verify a staged manifest, then atomically publish it over ``manifest_path``.
+
+    Verification re-digests the built tree through the manifest tool, so a
+    staged manifest that does not match what was built never replaces the
+    previous one. ``os.replace`` is atomic on the same filesystem, so readers
+    see either the old manifest or the verified new one.
+    """
+    if verify:
+        status = run_manifest_tool(
+            ["--lock", str(lock_path), "verify", "--manifest", str(staged)],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError(
+                "staged manifest failed verification; previous manifest retained",
+                exit_code=status,
+            )
+    os.replace(staged, manifest_path)
+    signal("manifest.promoted", path=_display_path(manifest_path, repo_root))
+
+
+def write_manifest_atomically(
+    lock_path: Path,
+    manifest_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Write, verify, and atomically publish a fresh artifact manifest."""
+    with _staged_manifest_path(manifest_path) as staged:
+        status = run_manifest_tool(
+            [
+                "--lock",
+                str(lock_path),
+                "write",
+                "--root",
+                str(repo_root),
+                "--output",
+                str(staged),
+            ],
+            repo_root=repo_root,
+            runner=runner,
+        )
+        if status != 0:
+            raise BuildError(
+                "manifest write failed; previous manifest retained", exit_code=status
+            )
+        if not staged.is_file():
+            raise BuildError("manifest write produced no output; previous manifest retained")
+        promote_staged_manifest(
+            staged,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+            verify=verify,
+        )
+
+
+def publish_manifest_file(
+    source: Path,
+    manifest_path: Path,
+    lock_path: Path,
+    repo_root: Path = REPO_ROOT,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verify: bool = True,
+) -> None:
+    """Verify and atomically publish an already-written manifest file."""
+    with _staged_manifest_path(manifest_path) as staged:
+        shutil.copyfile(source, staged)
+        promote_staged_manifest(
+            staged,
+            manifest_path,
+            lock_path,
+            repo_root=repo_root,
+            runner=runner,
+            verify=verify,
+        )
 
 
 def cmd_build(
@@ -536,13 +616,12 @@ def cmd_build(
 
     if mode == "single":
         build_all_circuits("single", toolchain, repo_root=repo_root, runner=runner)
-        status = run_manifest_tool(
-            ["--lock", str(lock_path), "write", "--output", str(manifest_path)],
+        write_manifest_atomically(
+            lock_path,
+            manifest_path,
             repo_root=repo_root,
             runner=runner,
         )
-        if status != 0:
-            raise BuildError("manifest write failed", exit_code=status)
         signal("run.ok", detail="manifest written")
         return EXIT_OK
 
@@ -1094,10 +1173,66 @@ def _generate_generic_circuit(
     return EXIT_OK
 
 
+def _read_secrets_from_stdin(stdin: TextIO | None = None) -> tuple[str, str]:
+    """Read credential_secret and nullifier_secret from a JSON object on stdin.
+
+    Never echoes raw stdin content in error messages to avoid leaking secrets.
+    """
+    stream = stdin if stdin is not None else sys.stdin
+    raw = stream.read()
+    if not raw or not raw.strip():
+        raise BuildError(
+            "expected JSON object with 'credential_secret' and 'nullifier_secret' on stdin",
+            exit_code=EXIT_USAGE,
+        )
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BuildError(
+            "invalid JSON on stdin for prover secrets",
+            exit_code=EXIT_USAGE,
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise BuildError(
+            "stdin secrets payload must be a JSON object",
+            exit_code=EXIT_USAGE,
+        )
+
+    credential_secret = payload.get("credential_secret")
+    nullifier_secret = payload.get("nullifier_secret")
+    if (
+        not isinstance(credential_secret, str)
+        or not credential_secret.strip()
+        or not isinstance(nullifier_secret, str)
+        or not nullifier_secret.strip()
+    ):
+        raise BuildError(
+            "stdin secrets JSON must contain non-empty string fields 'credential_secret' and 'nullifier_secret'",
+            exit_code=EXIT_USAGE,
+        )
+    return credential_secret.strip(), nullifier_secret.strip()
+
+
+def _require_cli_secrets_opt_in(allow_cli_secrets: bool) -> None:
+    """Gate CLI-supplied secrets behind --allow-cli-secrets and emit a warning."""
+    if not allow_cli_secrets:
+        raise BuildError(
+            "passing secrets via CLI arguments is disabled by default; "
+            "pipe a JSON object on stdin or pass --allow-cli-secrets for local debugging",
+            exit_code=EXIT_USAGE,
+        )
+    signal(
+        "secrets.cli_warning",
+        detail="prover secrets supplied via CLI arguments are visible in process listings; use stdin JSON outside local debugging",
+    )
+
+
 def cmd_generate(
     args: argparse.Namespace,
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    stdin: TextIO | None = None,
 ) -> int:
     apply_umask()
     toolchain = check_toolchain(runner=runner)
@@ -1105,16 +1240,36 @@ def cmd_generate(
 
     # Dissect positional args and optional flags
     pos_args: list[str] = list(args.args or [])
+    allow_cli_secrets = bool(getattr(args, "allow_cli_secrets", False))
+    secrets_stdin = bool(getattr(args, "secrets_stdin", False))
 
     if circuit == "silent_witness":
         video_hash = args.video_hash or (pos_args[0] if len(pos_args) > 0 else "")
-        credential_secret = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
-        nullifier_secret = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
+        cli_cred = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
+        cli_null = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
         output_dir = args.output_dir or (pos_args[3] if len(pos_args) > 3 else None)
+
+        if secrets_stdin and (cli_cred or cli_null):
+            raise BuildError(
+                "cannot combine --secrets-stdin with CLI secret arguments",
+                exit_code=EXIT_USAGE,
+            )
+
+        if cli_cred or cli_null:
+            _require_cli_secrets_opt_in(allow_cli_secrets)
+            credential_secret = cli_cred
+            nullifier_secret = cli_null
+        else:
+            if not video_hash:
+                raise BuildError(
+                    "usage: generate silent_witness --video-hash <video-hash-hex> [--output-dir <dir>] (secrets via stdin JSON)",
+                    exit_code=EXIT_USAGE,
+                )
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
 
         if not video_hash or not credential_secret or not nullifier_secret:
             raise BuildError(
-                "usage: generate silent_witness <video-hash-hex> <credential-secret-field> <nullifier-secret-field> [output-dir]",
+                "usage: generate silent_witness <video-hash-hex> [--allow-cli-secrets <credential-secret-field> <nullifier-secret-field>] [output-dir]",
                 exit_code=EXIT_USAGE,
             )
 
@@ -1130,21 +1285,43 @@ def cmd_generate(
 
     if circuit == "silent_witness_aggregator":
         video_hashes = list(args.video_hashes or [])
-        credential_secret = args.credential_secret or ""
-        nullifier_secret = args.nullifier_secret or ""
+        cli_cred = args.credential_secret or ""
+        cli_null = args.nullifier_secret or ""
         output_dir = args.output_dir
+        credential_secret = ""
+        nullifier_secret = ""
 
-        if pos_args:
-            # Parse like generate-silent-witness-aggregator.sh
-            # Last 2 or 3 args are secrets and optional output_dir
-            if len(pos_args) >= 4:
+        if secrets_stdin and (cli_cred or cli_null):
+            raise BuildError(
+                "cannot combine --secrets-stdin with CLI secret arguments",
+                exit_code=EXIT_USAGE,
+            )
+
+        if secrets_stdin:
+            if pos_args and not video_hashes:
+                video_hashes = list(pos_args)
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
+        elif cli_cred or cli_null:
+            _require_cli_secrets_opt_in(allow_cli_secrets)
+            if pos_args and not video_hashes:
+                video_hashes = list(pos_args)
+            credential_secret = cli_cred
+            nullifier_secret = cli_null
+        elif pos_args:
+            all_hex_hashes = all(bool(re.match(r"^[0-9a-fA-F]{64}$", item)) for item in pos_args)
+            if all_hex_hashes:
+                video_hashes = list(pos_args)
+                credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
+            elif len(pos_args) >= 3:
                 second_last = pos_args[-2]
                 last_arg = pos_args[-1]
                 if second_last.isdigit() and last_arg.isdigit():
+                    _require_cli_secrets_opt_in(allow_cli_secrets)
                     credential_secret = second_last
                     nullifier_secret = last_arg
                     video_hashes = pos_args[:-2]
-                elif second_last.isdigit():
+                elif len(pos_args) >= 4 and second_last.isdigit():
+                    _require_cli_secrets_opt_in(allow_cli_secrets)
                     credential_secret = pos_args[-3]
                     nullifier_secret = second_last
                     output_dir = last_arg
@@ -1165,10 +1342,12 @@ def cmd_generate(
                     "version": 1,
                     "type": "error",
                     "reasonCode": "malformed",
-                    "detail": "usage: generate silent_witness_aggregator <hash0> [<hash1>...] <cred_secret> <null_secret> [output-dir]",
+                    "detail": "usage: generate silent_witness_aggregator --video-hashes <hash0> [<hash1>...] (secrets via stdin JSON)",
                 }
                 print(json.dumps(err))
                 return EXIT_OK
+        else:
+            credential_secret, nullifier_secret = _read_secrets_from_stdin(stdin)
 
         if not video_hashes or not credential_secret or not nullifier_secret:
             err = {
@@ -1251,8 +1430,18 @@ def create_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("args", nargs="*", help="Positional arguments for generation")
     p_gen.add_argument("--video-hash", default=None, help="Video hash (32-byte hex string)")
     p_gen.add_argument("--video-hashes", nargs="+", default=None, help="List of video hashes")
-    p_gen.add_argument("--credential-secret", default=None, help="Credential secret field decimal")
-    p_gen.add_argument("--nullifier-secret", default=None, help="Nullifier secret field decimal")
+    p_gen.add_argument("--credential-secret", default=None, help="Credential secret field decimal (requires --allow-cli-secrets)")
+    p_gen.add_argument("--nullifier-secret", default=None, help="Nullifier secret field decimal (requires --allow-cli-secrets)")
+    p_gen.add_argument(
+        "--secrets-stdin",
+        action="store_true",
+        help="Read credential_secret and nullifier_secret as a JSON object from standard input",
+    )
+    p_gen.add_argument(
+        "--allow-cli-secrets",
+        action="store_true",
+        help="Allow passing secrets via CLI arguments for local debugging (emits a warning)",
+    )
     p_gen.add_argument("--output-dir", default=None, help="Output directory for generated artifacts")
     p_gen.add_argument("--verifier-scope", default="0", help="Verifier scope (optional)")
     p_gen.add_argument("--epoch", type=int, default=0, help="Epoch (optional)")

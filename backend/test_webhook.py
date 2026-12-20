@@ -11,9 +11,12 @@ from fetch_external import FetchResult
 from webhook import (
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
+    compute_lease_duration,
     dispatch_webhook,
+    lease_deliveries,
     queue_webhook_deliveries,
     sign_payload,
+    update_delivery_status,
     validate_event_types,
 )
 
@@ -80,11 +83,12 @@ def test_dispatch_webhook_success(mock_safe_urlopen, mock_update):
         "url": "http://example.com/webhook",
         "secret_key": "sec",
         "retry_count": 0,
+        "lease_token": "tok-1",
         "payload": {"event_type": "embed"},
     }
     dispatch_webhook(delivery)
 
-    mock_update.assert_called_once_with(1, True, 200, 0)
+    mock_update.assert_called_once_with(1, True, 200, 0, lease_token="tok-1")
 
 
 @mock.patch("webhook.update_delivery_status")
@@ -99,11 +103,12 @@ def test_dispatch_webhook_failure(mock_safe_urlopen, mock_update):
         "url": "http://example.com/webhook",
         "secret_key": "sec",
         "retry_count": 1,
+        "lease_token": "tok-2",
         "payload": {"event_type": "extract"},
     }
     dispatch_webhook(delivery)
 
-    mock_update.assert_called_once_with(2, False, 500, 1)
+    mock_update.assert_called_once_with(2, False, 500, 1, lease_token="tok-2")
 
 
 @mock.patch("webhook.update_delivery_status")
@@ -301,3 +306,103 @@ def test_new_headers_leave_signature_and_body_unchanged(
     assert header_values == ["3", "3"]
     for value in header_values:
         assert "a" * 64 not in value
+
+
+def test_compute_lease_duration_covers_sequential_batch():
+    # Default: 10 deliveries * (5s connect + 10s read) + 15s buffer = 165s
+    assert compute_lease_duration() == 165
+    assert compute_lease_duration(4, connect_timeout=2.5, read_timeout=5.0, buffer_seconds=10.0) == 40
+    assert compute_lease_duration(0, connect_timeout=0.0, read_timeout=0.0, buffer_seconds=0.0) == 1
+
+
+def test_lease_deliveries_stores_token_and_sizes_lease():
+    from datetime import datetime, timezone
+
+    connection, cursor, context = _queue_connection(None)
+    cursor.fetchall.return_value = [
+        {
+            "id": 11,
+            "subscription_id": 5,
+            "event_id": 99,
+            "retry_count": 1,
+            "lease_token": "fixedtoken123",
+        }
+    ]
+    cursor.fetchone.return_value = {
+        "url": "https://example.com/hook",
+        "secret_key": "sec",
+        "event_type": "register",
+        "file_name": None,
+        "video_hash": "a" * 64,
+        "metadata_hash": None,
+        "proof_id": None,
+        "tier": None,
+        "embedded_hash": None,
+        "tx_hash": None,
+        "tx_status": None,
+        "source_address": None,
+        "contract_id": None,
+        "metadata": None,
+        "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+    }
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context), \
+            mock.patch("webhook.uuid.uuid4", return_value=mock.Mock(hex="fixedtoken123")):
+        deliveries = lease_deliveries(limit=10, connect_timeout=5.0, read_timeout=10.0)
+
+    assert len(deliveries) == 1
+    assert deliveries[0]["delivery_id"] == 11
+    assert deliveries[0]["lease_token"] == "fixedtoken123"
+
+    update_sql, update_params = cursor.execute.call_args_list[0].args
+    assert "lease_token = %s" in update_sql
+    lease_expires, lease_token, now, _now2, _now3, limit = update_params
+    assert lease_token == "fixedtoken123"
+    assert limit == 10
+    assert (lease_expires - now).total_seconds() == 165
+    connection.commit.assert_called_once()
+
+
+def test_update_delivery_status_fences_with_lease_token():
+    connection, cursor, context = _queue_connection(None)
+    cursor.rowcount = 1
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(11, True, 200, 0, lease_token="tok-valid")
+
+    assert updated is True
+    sql, params = cursor.execute.call_args.args
+    assert "WHERE id = %s AND lease_token = %s" in sql
+    assert "lease_token = NULL" in sql
+    assert params[-2:] == (11, "tok-valid")
+    connection.commit.assert_called_once()
+
+
+def test_update_delivery_status_ignores_stale_lease_token(caplog):
+    import logging
+
+    connection, cursor, context = _queue_connection(None)
+    cursor.rowcount = 0
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context), \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        updated = update_delivery_status(11, False, 500, 0, lease_token="tok-stale")
+
+    assert updated is False
+    assert any("stale lease token" in r.getMessage() for r in caplog.records)
+    connection.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("bad_token", [None, ""])
+def test_update_delivery_status_rejects_missing_lease_token(bad_token):
+    connection, cursor, context = _queue_connection(None)
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        updated = update_delivery_status(11, True, 200, 0, lease_token=bad_token)
+
+    assert updated is False
+    cursor.execute.assert_not_called()
