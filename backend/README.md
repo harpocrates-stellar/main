@@ -118,7 +118,7 @@ reports key names only.
 | REGISTER_API_KEY_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the primary registration API key (ISO-8601) | yes | no |
 | REGISTER_API_KEY_PREVIOUS | string |  |  | Previous API key for proof registration (used during key rotation) | yes | no |
 | REGISTER_API_KEY_PREVIOUS_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the previous registration API key (ISO-8601) | yes | no |
-| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>) | yes | no |
+| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>[:<iso8601-not-after>]) | yes | no |
 | RETENTION_INTERVAL_SECONDS | integer | 3600 | must be positive | Interval between retention worker runs (seconds) | no | no |
 | RETENTION_WORKER_ENABLED | boolean | false |  | Enable or disable the retention worker | no | no |
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |
