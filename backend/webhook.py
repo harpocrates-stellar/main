@@ -3,11 +3,12 @@ import hmac
 import json
 import logging
 import math
+import random
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 import urllib.request
 import urllib.error
 
@@ -37,7 +38,45 @@ _DEFAULT_LEASE_BUFFER_SECONDS: float = 15.0
 
 
 MAX_RETRIES = 5
-RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400] # 10s, 1m, 5m, 1h, 1d
+RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400]  # 10s, 1m, 5m, 1h, 1d
+RETRY_JITTER_FRACTION: float = 0.2
+
+
+def compute_retry_delay(
+    retry_count: int,
+    *,
+    jitter_fraction: float = RETRY_JITTER_FRACTION,
+    random_func: Callable[[], float] = random.random,
+) -> float:
+    """Compute retry backoff delay in seconds with bounded jitter.
+
+    Applies symmetric jitter of ``±jitter_fraction`` around the base schedule
+    entry in ``RETRY_BACKOFF_SECONDS``, clamped to ``[0, RETRY_BACKOFF_SECONDS[-1]]``
+    so the maximum delay is never exceeded.
+    """
+    if not isinstance(jitter_fraction, (int, float)) or isinstance(jitter_fraction, bool):
+        raise ValueError("jitter_fraction must be a finite float between 0.0 and 1.0")
+    jitter = float(jitter_fraction)
+    if not math.isfinite(jitter) or jitter < 0.0 or jitter > 1.0:
+        raise ValueError("jitter_fraction must be a finite float between 0.0 and 1.0")
+
+    index = max(0, int(retry_count))
+    base_delay = float(
+        RETRY_BACKOFF_SECONDS[index]
+        if index < len(RETRY_BACKOFF_SECONDS)
+        else RETRY_BACKOFF_SECONDS[-1]
+    )
+    max_delay = float(RETRY_BACKOFF_SECONDS[-1])
+
+    if jitter == 0.0:
+        return min(base_delay, max_delay)
+
+    sample = float(random_func())
+    if not math.isfinite(sample):
+        raise ValueError("random_func must return a finite float")
+    clamped_sample = min(1.0, max(0.0, sample))
+    factor = 1.0 + (2.0 * clamped_sample - 1.0) * jitter
+    return max(0.0, min(base_delay * factor, max_delay))
 
 
 # Fixed allow-list of event types a subscription may filter on.
@@ -226,6 +265,9 @@ def update_delivery_status(
     status_code: Optional[int],
     retry_count: int,
     lease_token: Optional[str] = None,
+    *,
+    jitter_fraction: float = RETRY_JITTER_FRACTION,
+    random_func: Callable[[], float] = random.random,
 ) -> bool:
     if not database_url():
         return False
@@ -245,7 +287,11 @@ def update_delivery_status(
             status = 'dead_letter'
         else:
             status = 'failed'
-            delay = RETRY_BACKOFF_SECONDS[retry_count] if retry_count < len(RETRY_BACKOFF_SECONDS) else RETRY_BACKOFF_SECONDS[-1]
+            delay = compute_retry_delay(
+                retry_count,
+                jitter_fraction=jitter_fraction,
+                random_func=random_func,
+            )
             next_retry_at = now + timedelta(seconds=delay)
             retry_count += 1
 

@@ -233,16 +233,18 @@ row concurrently:
   delivery becomes eligible again.
 
 The backend allows **five retries after the initial attempt**, for six HTTP
-attempts total. There is no jitter. Each failure below uses the delay that
-follows it:
+attempts total. Each retry delay applies bounded symmetric jitter of **±20%**
+(`RETRY_JITTER_FRACTION = 0.2`) around the base schedule below so receivers
+that fail together do not retry in lockstep, while capping the final delay at
+the 86,400-second maximum:
 
 | Attempt | `retry_count` during attempt | If the attempt fails |
 | --- | --- | --- |
-| Initial | 0 | `failed`; next attempt after 10 seconds |
-| Retry 1 | 1 | next attempt after 60 seconds |
-| Retry 2 | 2 | next attempt after 300 seconds (5 minutes) |
-| Retry 3 | 3 | next attempt after 3,600 seconds (1 hour) |
-| Retry 4 | 4 | next attempt after 86,400 seconds (24 hours) |
+| Initial | 0 | `failed`; next attempt after 10 seconds (±20%, 8–12s) |
+| Retry 1 | 1 | next attempt after 60 seconds (±20%, 48–72s) |
+| Retry 2 | 2 | next attempt after 300 seconds (5 minutes, ±20%) |
+| Retry 3 | 3 | next attempt after 3,600 seconds (1 hour, ±20%) |
+| Retry 4 | 4 | next attempt after 86,400 seconds (24 hours, −20% to +0%, capped at 86,400s) |
 | Retry 5 | 5 | `dead_letter`; no further attempts |
 
 A successful attempt is marked `success` and stops retrying. A delivery that
