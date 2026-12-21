@@ -43,7 +43,7 @@ vi.mock("./hooks/useVerification", () => ({
   useVerification: () => ({ chainProof: null, loadSharedVerification }),
 }));
 vi.mock("./hooks/useOpenDisputeCount", () => ({
-  useOpenDisputeCount: () => 0,
+  useOpenDisputeCount: () => ({ status: 'known', count: 0 }),
 }));
 vi.mock("./stellar", () => ({ CONTRACT_NETWORK_PASSPHRASE: "test-network" }));
 vi.mock("./provenance/provenanceModel", () => ({
