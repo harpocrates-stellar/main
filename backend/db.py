@@ -700,14 +700,12 @@ def find_proof_events_by_video_and_proof_id(
     beyond the page; callers should surface this to clients rather than
     silently dropping history.
 
-    Uses an in-memory fallback when no ``DATABASE_URL`` is set, mirroring the
-    behaviour of :func:`find_proof_events_by_video`.
+    ``proof_id`` is matched case-insensitively (callers pass it lowercased),
+    matching the batch endpoint's existing behaviour. Without ``DATABASE_URL``
+    there is no event store, mirroring :func:`find_proof_events_by_video`.
     """
     if not database_url():
-        all_rows = _memory_proof_events_by(video_hash=video_hash, proof_id=proof_id)
-        page_size = clamp_proof_events_limit(limit)
-        truncated = len(all_rows) > page_size
-        return all_rows[:page_size], truncated
+        return [], False
 
     page_size = clamp_proof_events_limit(limit)
     fetch_size = page_size + 1
@@ -738,7 +736,7 @@ def find_proof_events_by_video_and_proof_id(
                     created_at
                 from proof_events
                 where video_hash = %s
-                  and proof_id = %s
+                  and lower(proof_id) = %s
                 order by id desc
                 limit %s;
                 """,

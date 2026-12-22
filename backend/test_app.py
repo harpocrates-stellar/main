@@ -153,9 +153,9 @@ class AppHardeningTest(unittest.TestCase):
     def test_verify_batch_success(self) -> None:
         video_hash = "1" * 64
         proof_id = "2" * 64
-        app_module.db.insert_proof_event(event_type="extract", video_hash=video_hash, proof_id=proof_id, tx_status="confirmed")
-        
-        response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
+        events = [{"event_type": "extract", "video_hash": video_hash, "proof_id": proof_id, "tx_status": "confirmed"}]
+        with patch("app.find_proof_events_by_video", return_value=(events, None)):
+            response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["results"][0]["status"], "verified")
 
@@ -178,7 +178,58 @@ class AppHardeningTest(unittest.TestCase):
         with patch("app.find_proof_events_by_video", side_effect=RuntimeError("db error")):
             response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": "1" * 64}]})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json["results"][0]["status"], "dependency_failure")
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # error field must be a stable code, never raw exception text
+            self.assertEqual(result["error"], "DEPENDENCY_UNAVAILABLE")
+
+    def test_verify_batch_dependency_error_does_not_leak_exception_text(self) -> None:
+        """Raw exception messages (db hostnames, driver details) must not reach callers."""
+        sensitive_detail = "postgresql://user:secret@db.internal.example.com:5432/prod"
+        with patch(
+            "app.find_proof_events_by_video",
+            side_effect=RuntimeError(sensitive_detail),
+        ):
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": "a" * 64}]},
+            )
+            self.assertEqual(response.status_code, 200)
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # The sensitive connection string must never appear in any part of the response
+            response_text = response.get_data(as_text=True)
+            self.assertNotIn(sensitive_detail, response_text)
+            self.assertNotIn("postgresql://", response_text)
+            self.assertNotIn("db.internal.example.com", response_text)
+
+
+    def test_verify_batch_matches_proof_id_case_insensitively(self) -> None:
+        video_hash = "a" * 64
+        stored_proof_id = "B" * 64
+        events = [{"proof_id": stored_proof_id, "tx_status": "confirmed"}]
+        # The targeted query matches lower(proof_id), so a stored uppercase id is found.
+        with patch("app.find_proof_events_by_video_and_proof_id", return_value=(events, False)) as lookup:
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": video_hash.upper(), "proofId": "B" * 64}]},
+            )
+        lookup.assert_called_once_with(video_hash, "b" * 64)
+        self.assertEqual(response.status_code, 200)
+        result = response.json["results"][0]
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["videoHash"], video_hash)
+        self.assertEqual(result["proofId"], "b" * 64)
+
+    def test_verify_batch_mismatched_proof_id_is_not_found(self) -> None:
+        # The targeted query returns no rows when the proof id doesn't match.
+        with patch("app.find_proof_events_by_video_and_proof_id", return_value=([], False)):
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": "a" * 64, "proofId": "D" * 64}]},
+            )
+        self.assertEqual(response.json["results"][0]["status"], "not_found")
+
     def setUp(self) -> None:
         metrics_collector.reset()
         self.client = app_module.app.test_client()

@@ -168,6 +168,8 @@ call can succeed.
 | 116 | `RoleInvitationExpired` | expired | no | The pending role invitation has expired and can no longer be accepted. |
 | 117 | `DuplicateSchema` | conflict | no | The `schema_hash` is already registered. |
 | 118 | `InvalidSchemaParameters` | malformed | no | Schema registration supplied version 0 or an attribute count outside `1..=16`. |
+| 119 | `ProofAlreadyRevoked` | revoked | no | A revoked proof cannot transition to expired. |
+| 120 | `TimelockDecreaseRequiresProposal` | state | no | `set_timelock_min_delay_secs` was asked to lower the delay; decreases go through a `SetTimelockMinDelay` timelocked proposal. |
 
 ## Privacy Rules
 

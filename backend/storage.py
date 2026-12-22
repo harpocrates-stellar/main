@@ -453,17 +453,41 @@ class BlobStore:
     def collect_unreferenced(self, referenced_names: set[str]) -> list[Path]:
         """Return paths of blobs not in *referenced_names* (for GC).
 
-        Only files directly inside the storage root are considered; the
-        caller decides whether to delete them.
+        Walks the storage root and any nested sub-directories permitted by
+        :meth:`write`, comparing each file's normalized POSIX relative path
+        against *referenced_names*. Symlinks (both files and directories) are
+        never followed, ensuring collection cannot traverse or report paths
+        outside the storage root. The caller decides whether to delete the
+        returned paths.
         """
         storage_root = self._config.storage_path.resolve()
         if not storage_root.is_dir():
             return []
 
+        normalized_refs = {
+            Path(name.replace("\\", "/")).as_posix()
+            for name in referenced_names
+            if name
+        }
+
         unreferenced: list[Path] = []
-        for entry in storage_root.iterdir():
-            if entry.is_file() and entry.name not in referenced_names:
-                unreferenced.append(entry)
+        for current_root, dirnames, filenames in os.walk(storage_root, followlinks=False):
+            current_dir = Path(current_root)
+            # Never descend into symlinked subdirectories.
+            dirnames[:] = sorted(
+                d for d in dirnames if not (current_dir / d).is_symlink()
+            )
+            for filename in sorted(filenames):
+                entry = current_dir / filename
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                resolved = entry.resolve()
+                try:
+                    rel_posix = resolved.relative_to(storage_root).as_posix()
+                except ValueError:
+                    continue
+                if rel_posix not in normalized_refs:
+                    unreferenced.append(resolved)
         return unreferenced
 
     # ------------------------------------------------------------------
@@ -658,80 +682,99 @@ def _positive_env_bytes(name: str) -> int | None:
     return parsed
 
 
+def directory_used_bytes(target_dir: Path) -> int:
+    if not target_dir.exists():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(target_dir):
+        for name in files:
+            try:
+                total += (Path(root) / name).stat().st_size
+            except OSError:
+                continue
+    return total
 
-# ---------------------------------------------------------------------------
-# Atomic write helpers
-# ---------------------------------------------------------------------------
 
-import errno as _errno
-import os as _os
+def check_storage_capacity(
+    target_dir: Path | str,
+    required_bytes: int,
+    *,
+    quota_bytes: int | None = None,
+    min_free_bytes: int | None = None,
+) -> None:
+    """Verify configured quota and filesystem free capacity before writing bytes."""
+    if required_bytes < 0:
+        raise ValueError("required_bytes must be non-negative")
+    directory = Path(target_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+
+    effective_quota = (
+        quota_bytes
+        if quota_bytes is not None
+        else _positive_env_bytes("HARPOCRATES_STORAGE_QUOTA_BYTES")
+    )
+    if effective_quota is not None:
+        used = directory_used_bytes(directory)
+        if used + required_bytes > effective_quota:
+            raise StorageQuotaExhaustedError("configured storage byte quota exceeded")
+
+    effective_min_free = (
+        min_free_bytes
+        if min_free_bytes is not None
+        else (_positive_env_bytes("HARPOCRATES_STORAGE_MIN_FREE_BYTES") or 0)
+    )
+    try:
+        usage = shutil.disk_usage(directory)
+    except OSError as exc:
+        raise classify_storage_exception(exc) from exc
+    if usage.free < required_bytes + effective_min_free:
+        raise StorageQuotaExhaustedError("insufficient filesystem free capacity")
 
 
 def atomic_write_blob_bytes(
-    path: Path,
-    data: bytes,
+    target_path: Path | str,
+    payload: bytes,
     *,
     quota_bytes: int | None = None,
-) -> Path:
-    """Write *data* to *path* atomically via a sibling temporary file.
-
-    Raises :class:`~evidence_storage.StorageQuotaExhaustedError` when
-    *quota_bytes* is set and ``len(data) > quota_bytes``.
-
-    Uses ``os.replace`` for an atomic rename so an interrupted write never
-    leaves a partial file at *path*.  Any existing file at *path* is left
-    intact if the write fails.
-    """
-    from evidence_storage import StorageQuotaExhaustedError as _QuotaError  # local import avoids cycle
-
-    if quota_bytes is not None and len(data) > quota_bytes:
-        raise _QuotaError(
-            f"blob ({len(data)} bytes) exceeds quota ({quota_bytes} bytes)"
-        )
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / (path.name + ".tmp")
-    fd = None
-    try:
-        raw_fd = _os.open(str(tmp), _os.O_WRONLY | _os.O_CREAT | _os.O_TRUNC, 0o600)
-        f = _os.fdopen(raw_fd, "wb")
-        try:
-            f.write(data)
-        finally:
-            f.close()
-        _os.replace(str(tmp), str(path))
-    except OSError as exc:
-        try:
-            Path(tmp).unlink(missing_ok=True)
-        except OSError:
-            pass
-        if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", None)):
-            raise _QuotaError(str(exc)) from exc
-        raise
-    return path
-
-
-def classify_storage_exception(exc: Exception) -> Exception:
-    """Classify an OSError into a typed storage exception.
-
-    Returns a :class:`~evidence_storage.StorageQuotaExhaustedError` for
-    ENOSPC / EDQUOT errors, or a :class:`~evidence_storage.StorageIOUnavailableError`
-    for all other failures.  The returned exception carries a stable
-    ``reason_code`` and never echoes filesystem paths in its string
-    representation.
-    """
-    from evidence_storage import (  # local import avoids cycle
-        StorageQuotaExhaustedError as _QuotaError,
-        StorageIOUnavailableError as _IOError,
+    min_free_bytes: int | None = None,
+) -> int:
+    """Write blob bytes atomically while preserving existing files on quota exhaustion."""
+    dest = Path(target_path)
+    parent = dest.parent
+    check_storage_capacity(
+        parent,
+        len(payload),
+        quota_bytes=quota_bytes,
+        min_free_bytes=min_free_bytes,
     )
-
-    if isinstance(exc, OSError):
-        if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", None)):
-            # Suppress the OS error message: it may contain filesystem paths.
-            err = _QuotaError("Storage quota exhausted")
-            return err
-
-    err = _IOError("Storage I/O unavailable")
-    return err
-
+    fd: int | None = None
+    tmp_path: str | None = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=str(parent), prefix=".blob_", suffix=".tmp")
+        handle = os.fdopen(fd, "wb")
+        fd = None
+        with handle:
+            handle.write(payload)
+            handle.flush()
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        return len(payload)
+    except BaseException as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if isinstance(exc, (OSError, EvidenceStorageOperationalError)):
+            raise classify_storage_exception(exc) from exc
+        raise

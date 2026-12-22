@@ -1371,73 +1371,120 @@ class ResumableUploadSessionStore:
 
 
 # ---------------------------------------------------------------------------
-# Upload integrity report
+# Offline upload integrity reporting for failed sessions
 # ---------------------------------------------------------------------------
 
-INTEGRITY_REPORT_SCHEMA_VERSION: str = "1.0"
+INTEGRITY_REPORT_SCHEMA_VERSION = 1
 
-# Byte-count comparison status codes.
-BYTE_COUNT_STATUS_MATCHED: str = "matched"
-BYTE_COUNT_STATUS_UNDERFLOW: str = "underflow"
-BYTE_COUNT_STATUS_OVERFLOW: str = "overflow"
-BYTE_COUNT_STATUS_UNKNOWN: str = "unknown"
+DIGEST_STATUS_MATCHED = "matched"
+DIGEST_STATUS_MISMATCH = "mismatch"
+DIGEST_STATUS_UNVERIFIED = "unverified"
+DIGEST_STATUS_UNAVAILABLE = "unavailable"
 
-# Digest comparison status codes.
-DIGEST_STATUS_MATCHED: str = "matched"
-DIGEST_STATUS_MISMATCH: str = "mismatch"
-DIGEST_STATUS_UNAVAILABLE: str = "unavailable"
-DIGEST_STATUS_UNVERIFIED: str = "unverified"
+BYTE_COUNT_STATUS_MATCHED = "matched"
+BYTE_COUNT_STATUS_UNDERFLOW = "underflow"
+BYTE_COUNT_STATUS_OVERFLOW = "overflow"
+BYTE_COUNT_STATUS_UNKNOWN = "unknown"
 
-# Regex used to validate session IDs. Only hex UUIDs and simple slug-style
-# identifiers are accepted.  Any path-traversal characters are rejected.
-_SESSION_ID_SAFE_RE = re.compile(r'^[0-9a-zA-Z][0-9a-zA-Z\-_]{0,127}$')
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_CHUNK_FILE_RE = re.compile(r"^chunk-(\d+)$")
 
 
-@dataclass
-class ChunkIntegrityRecord:
-    """Per-chunk byte-count and digest status."""
+def _normalize_digest(digest: Optional[str]) -> Optional[str]:
+    if digest is None:
+        return None
+    normalized = digest.strip().lower()
+    return normalized or None
 
-    index: int
+
+def _sanitize_session_id(session_id: Optional[str]) -> Optional[str]:
+    """Return *session_id* only if it is an opaque identifier, never a path."""
+    if session_id is None:
+        return None
+    candidate = session_id.strip()
+    if not candidate or ".." in candidate or not _SAFE_SESSION_ID_RE.match(candidate):
+        return None
+    return candidate
+
+
+def _classify_digest_status(
+    expected_digest: Optional[str],
+    observed_digest: Optional[str],
+) -> str:
+    if observed_digest is None:
+        return DIGEST_STATUS_UNAVAILABLE
+    if expected_digest is None:
+        return DIGEST_STATUS_UNVERIFIED
+    if observed_digest == expected_digest:
+        return DIGEST_STATUS_MATCHED
+    return DIGEST_STATUS_MISMATCH
+
+
+def _classify_byte_count_status(
+    expected_bytes: Optional[int],
+    observed_bytes: int,
+) -> str:
+    if expected_bytes is None:
+        return BYTE_COUNT_STATUS_UNKNOWN
+    if observed_bytes == expected_bytes:
+        return BYTE_COUNT_STATUS_MATCHED
+    if observed_bytes < expected_bytes:
+        return BYTE_COUNT_STATUS_UNDERFLOW
+    return BYTE_COUNT_STATUS_OVERFLOW
+
+
+@dataclass(frozen=True)
+class ChunkIntegritySummary:
+    """Privacy-safe integrity summary for a single indexed upload chunk.
+
+    Contains only numeric indices, byte counts, and SHA-256 digest metadata —
+    never uploaded media bytes or private filenames.
+    """
+
+    chunk_index: int
+    observed_bytes: int
+    observed_digest: Optional[str]
+    expected_bytes: Optional[int] = None
+    expected_digest: Optional[str] = None
     byte_count_status: str = BYTE_COUNT_STATUS_UNKNOWN
     digest_status: str = DIGEST_STATUS_UNVERIFIED
-    observed_bytes: int = 0
-    observed_digest: Optional[str] = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
-            "index": self.index,
-            "byte_count_status": self.byte_count_status,
-            "digest_status": self.digest_status,
+            "chunk_index": self.chunk_index,
+            "expected_bytes": self.expected_bytes,
             "observed_bytes": self.observed_bytes,
+            "byte_count_status": self.byte_count_status,
+            "expected_digest": self.expected_digest,
+            "observed_digest": self.observed_digest,
+            "digest_status": self.digest_status,
         }
 
 
-@dataclass
+@dataclass(frozen=True)
 class UploadIntegrityReport:
-    """Offline integrity report for a failed or completed upload session.
+    """Offline integrity report for a failed (or inspected) upload session.
 
-    Contains only stable, privacy-safe metadata: counts, digests, and
-    status codes.  Never includes raw payload bytes, filesystem paths,
-    private filenames, or any value derived from the uploaded content
-    beyond its digest.
+    Excludes uploaded media bytes, filesystem paths, and private filenames.
     """
 
-    schema_version: str = INTEGRITY_REPORT_SCHEMA_VERSION
-    session_id: Optional[str] = None
-    status: str = "unknown"
-    failure_reason: Optional[str] = None
-    expected_bytes: Optional[int] = None
-    observed_bytes: int = 0
-    byte_count_status: str = BYTE_COUNT_STATUS_UNKNOWN
-    expected_digest: Optional[str] = None
-    observed_digest: Optional[str] = None
-    digest_status: str = DIGEST_STATUS_UNVERIFIED
-    chunk_count: int = 0
-    missing_chunk_indices: tuple = ()
-    chunks: list = field(default_factory=list)
+    schema_version: int
+    session_id: Optional[str]
+    status: str
+    failure_reason: Optional[str]
+    expected_bytes: Optional[int]
+    observed_bytes: int
+    byte_count_status: str
+    expected_digest: Optional[str]
+    observed_digest: Optional[str]
+    digest_status: str
+    chunk_count: int
+    missing_chunk_indices: Tuple[int, ...]
+    chunks: Tuple[ChunkIntegritySummary, ...]
+    generated_at: str
 
-    def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {
+    def to_dict(self) -> Dict[str, Any]:
+        return {
             "schema_version": self.schema_version,
             "session_id": self.session_id,
             "status": self.status,
@@ -1450,225 +1497,12 @@ class UploadIntegrityReport:
             "digest_status": self.digest_status,
             "chunk_count": self.chunk_count,
             "missing_chunk_indices": list(self.missing_chunk_indices),
+            "chunks": [chunk.to_dict() for chunk in self.chunks],
+            "generated_at": self.generated_at,
         }
-        return d
 
     def to_json(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
-
-
-def _safe_session_id(session_id: Optional[str]) -> Optional[str]:
-    """Return *session_id* if it passes validation, else ``None``."""
-    if session_id is None:
-        return None
-    if not isinstance(session_id, str):
-        return None
-    if not _SESSION_ID_SAFE_RE.match(session_id):
-        return None
-    # Reject anything that looks like a path component.
-    if "/" in session_id or "\\" in session_id or ".." in session_id:
-        return None
-    return session_id
-
-
-def _classify_byte_count(
-    observed: int,
-    expected: Optional[int],
-    max_size: Optional[int] = None,
-) -> str:
-    if max_size is not None and observed > max_size:
-        return BYTE_COUNT_STATUS_OVERFLOW
-    if expected is None:
-        return BYTE_COUNT_STATUS_UNKNOWN
-    if observed == expected:
-        return BYTE_COUNT_STATUS_MATCHED
-    if observed < expected:
-        return BYTE_COUNT_STATUS_UNDERFLOW
-    return BYTE_COUNT_STATUS_OVERFLOW
-
-
-def _classify_digest(
-    observed: Optional[str],
-    expected: Optional[str],
-) -> str:
-    if expected is None or observed is None:
-        if observed is None and expected is None:
-            return DIGEST_STATUS_UNAVAILABLE
-        if observed is None:
-            return DIGEST_STATUS_UNAVAILABLE
-        return DIGEST_STATUS_UNVERIFIED
-    if observed.lower() == expected.lower():
-        return DIGEST_STATUS_MATCHED
-    return DIGEST_STATUS_MISMATCH
-
-
-def inspect_failed_upload_session(
-    session_dir: Path,
-    *,
-    session_id: Optional[str] = None,
-    expected_bytes: Optional[int] = None,
-    expected_digest: Optional[str] = None,
-    expected_chunks: Optional[int] = None,
-    chunk_expectations: Optional[dict[int, tuple[int, str]]] = None,
-    chunk_size: Optional[int] = None,
-    max_size: Optional[int] = None,
-) -> UploadIntegrityReport:
-    """Build an :class:`UploadIntegrityReport` by inspecting *session_dir*.
-
-    Privacy constraints
-    -------------------
-    * *session_id* is validated against :data:`_SESSION_ID_SAFE_RE`.  Any
-      value that looks like a path (contains ``/``, ``\\``, or ``..``) is
-      replaced with ``None`` in the report.
-    * Filesystem paths are never included in the report.
-    * Payload bytes are only processed to compute their digest.
-    * Stray files whose names do not match the ``chunk-<N>`` pattern are
-      silently ignored and never echoed in output.
-    """
-    session_dir = Path(session_dir)
-    safe_id = _safe_session_id(session_id)
-
-    report = UploadIntegrityReport(
-        session_id=safe_id,
-        expected_bytes=expected_bytes,
-        expected_digest=expected_digest.lower() if expected_digest else None,
-    )
-
-    # --- Check for missing or empty session directory ---
-    if not session_dir.exists():
-        report.status = "failed"
-        report.failure_reason = "missing_session"
-        report.observed_bytes = 0
-        report.byte_count_status = _classify_byte_count(0, expected_bytes, max_size)
-        report.digest_status = DIGEST_STATUS_UNAVAILABLE
-        if expected_chunks is not None:
-            report.missing_chunk_indices = tuple(range(expected_chunks))
-        return report
-
-    # Discover chunk files: only files matching chunk-<N> pattern.
-    chunk_re = re.compile(r'^chunk-(\d+)$')
-    chunk_files: dict[int, Path] = {}
-    for entry in session_dir.iterdir():
-        m = chunk_re.match(entry.name)
-        if m and entry.is_file():
-            chunk_files[int(m.group(1))] = entry
-
-    if not chunk_files:
-        report.status = "failed"
-        report.failure_reason = "empty_session"
-        report.observed_bytes = 0
-        report.byte_count_status = _classify_byte_count(0, expected_bytes, max_size)
-        report.digest_status = DIGEST_STATUS_UNAVAILABLE
-        if expected_chunks is not None:
-            report.missing_chunk_indices = tuple(range(expected_chunks))
-        return report
-
-    # Identify missing chunks when expected_chunks is known.
-    if expected_chunks is not None:
-        expected_indices = set(range(expected_chunks))
-        present_indices = set(chunk_files.keys())
-        missing = sorted(expected_indices - present_indices)
-    else:
-        missing = []
-
-    if missing:
-        # Can't compute a reliable digest when chunks are missing.
-        observed_bytes = sum(p.stat().st_size for p in chunk_files.values())
-        report.status = "failed"
-        report.failure_reason = "chunk_gap"
-        report.observed_bytes = observed_bytes
-        report.chunk_count = len(chunk_files)
-        report.missing_chunk_indices = tuple(missing)
-        report.byte_count_status = BYTE_COUNT_STATUS_UNKNOWN
-        report.digest_status = DIGEST_STATUS_UNVERIFIED
-        return report
-
-    # Assemble chunks in order and compute combined digest.
-    chunk_indices = sorted(chunk_files.keys())
-    combined_hasher = hashlib.sha256()
-    combined_bytes = 0
-    chunk_records: list[ChunkIntegrityRecord] = []
-
-    for idx in chunk_indices:
-        chunk_path = chunk_files[idx]
-        # Read in configurable chunk sizes to avoid loading huge files.
-        read_size = chunk_size or 65536
-        chunk_hasher = hashlib.sha256()
-        chunk_observed_bytes = 0
-        with chunk_path.open("rb") as fh:
-            while True:
-                block = fh.read(read_size)
-                if not block:
-                    break
-                chunk_hasher.update(block)
-                combined_hasher.update(block)
-                combined_bytes += len(block)
-                chunk_observed_bytes += len(block)
-
-        # Check size limit
-        if max_size is not None and combined_bytes > max_size:
-            report.status = "failed"
-            report.failure_reason = "size_limit_exceeded"
-            report.observed_bytes = combined_bytes
-            report.byte_count_status = BYTE_COUNT_STATUS_OVERFLOW
-            report.chunk_count = len(chunk_indices)
-            report.digest_status = DIGEST_STATUS_UNVERIFIED
-            return report
-
-        # Build chunk-level record.
-        chunk_digest = chunk_hasher.hexdigest()
-        chunk_rec = ChunkIntegrityRecord(
-            index=idx,
-            observed_bytes=chunk_observed_bytes,
-        )
-        if chunk_expectations is not None and idx in chunk_expectations:
-            exp_bytes, exp_digest = chunk_expectations[idx]
-            chunk_rec.byte_count_status = _classify_byte_count(chunk_observed_bytes, exp_bytes)
-            chunk_rec.digest_status = _classify_digest(chunk_digest, exp_digest)
-        else:
-            chunk_rec.byte_count_status = (
-                BYTE_COUNT_STATUS_MATCHED
-                if expected_bytes is None
-                else BYTE_COUNT_STATUS_UNKNOWN
-            )
-        chunk_rec.observed_digest = chunk_digest
-        chunk_records.append(chunk_rec)
-
-    observed_digest = combined_hasher.hexdigest()
-    report.observed_bytes = combined_bytes
-    report.observed_digest = observed_digest
-    report.chunk_count = len(chunk_indices)
-    report.chunks = chunk_records
-    report.missing_chunk_indices = ()
-
-    # Classify byte count
-    report.byte_count_status = _classify_byte_count(combined_bytes, expected_bytes, max_size)
-
-    # Classify digest
-    report.digest_status = _classify_digest(
-        observed_digest,
-        expected_digest.lower() if expected_digest else None,
-    )
-
-    # Determine overall status and failure reason
-    if report.byte_count_status == BYTE_COUNT_STATUS_OVERFLOW:
-        report.status = "failed"
-        report.failure_reason = "size_limit_exceeded"
-    elif report.byte_count_status not in (BYTE_COUNT_STATUS_MATCHED, BYTE_COUNT_STATUS_UNKNOWN):
-        report.status = "failed"
-        report.failure_reason = "byte_count_mismatch"
-    elif report.digest_status == DIGEST_STATUS_MISMATCH:
-        report.status = "failed"
-        report.failure_reason = "digest_mismatch"
-    elif report.digest_status == DIGEST_STATUS_MATCHED and report.byte_count_status == BYTE_COUNT_STATUS_MATCHED:
-        report.status = "verified"
-    elif report.digest_status in (DIGEST_STATUS_UNVERIFIED, DIGEST_STATUS_UNAVAILABLE):
-        report.status = "failed"
-        report.failure_reason = "unverified"
-    else:
-        report.status = "verified"
-
-    return report
+        return json.dumps(self.to_dict(), sort_keys=True, indent=2)
 
 
 def build_upload_integrity_report(
@@ -1679,38 +1513,437 @@ def build_upload_integrity_report(
     expected_digest: Optional[str] = None,
     observed_digest: Optional[str] = None,
     failure_reason: Optional[str] = None,
+    chunks: Iterable[ChunkIntegritySummary] = (),
+    missing_chunk_indices: Iterable[int] = (),
+    max_bytes: Optional[int] = None,
 ) -> UploadIntegrityReport:
-    """Build an :class:`UploadIntegrityReport` from explicit values.
+    """Construct a privacy-safe ``UploadIntegrityReport`` from session metrics."""
+    norm_expected_digest = _normalize_digest(expected_digest)
+    norm_observed_digest = _normalize_digest(observed_digest)
+    byte_status = _classify_byte_count_status(expected_bytes, observed_bytes)
+    digest_status = _classify_digest_status(norm_expected_digest, norm_observed_digest)
 
-    Intended for recording the outcome of admission-rejected uploads or
-    uploads that never reached the session directory.
-    """
-    safe_id = _safe_session_id(session_id)
-    byte_count_status = _classify_byte_count(observed_bytes, expected_bytes)
-    digest_status = _classify_digest(observed_digest, expected_digest)
+    chunk_tuple = tuple(chunks)
+    missing_tuple = tuple(sorted(set(missing_chunk_indices)))
+
+    inferred_reason = failure_reason
+    if inferred_reason is None:
+        if max_bytes is not None and max_bytes > 0 and observed_bytes > max_bytes:
+            inferred_reason = "size_limit_exceeded"
+        elif missing_tuple:
+            inferred_reason = "chunk_gap"
+        elif byte_status in (BYTE_COUNT_STATUS_UNDERFLOW, BYTE_COUNT_STATUS_OVERFLOW):
+            inferred_reason = "byte_count_mismatch"
+        elif digest_status == DIGEST_STATUS_MISMATCH:
+            inferred_reason = "digest_mismatch"
+
+    status = "failed" if inferred_reason is not None else "verified"
 
     return UploadIntegrityReport(
-        session_id=safe_id,
-        status="failed" if failure_reason else "verified",
-        failure_reason=failure_reason,
+        schema_version=INTEGRITY_REPORT_SCHEMA_VERSION,
+        session_id=_sanitize_session_id(session_id),
+        status=status,
+        failure_reason=inferred_reason,
         expected_bytes=expected_bytes,
         observed_bytes=observed_bytes,
-        byte_count_status=byte_count_status,
-        expected_digest=expected_digest.lower() if expected_digest else None,
-        observed_digest=observed_digest.lower() if observed_digest else None,
+        byte_count_status=byte_status,
+        expected_digest=norm_expected_digest,
+        observed_digest=norm_observed_digest,
         digest_status=digest_status,
+        chunk_count=len(chunk_tuple),
+        missing_chunk_indices=missing_tuple,
+        chunks=chunk_tuple,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def inspect_failed_upload_session(
+    session_dir: Union[str, Path],
+    *,
+    session_id: Optional[str] = None,
+    expected_bytes: Optional[int] = None,
+    expected_digest: Optional[str] = None,
+    expected_chunks: Optional[int] = None,
+    chunk_expectations: Optional[
+        Mapping[int, Tuple[Optional[int], Optional[str]]]
+    ] = None,
+    failure_reason: Optional[str] = None,
+    chunk_size: int | None = None,
+    max_size: int | None = None,
+) -> UploadIntegrityReport:
+    """Inspect a session directory offline and produce an ``UploadIntegrityReport``.
+
+    Reads only ``chunk-<N>`` files in bounded chunks while computing SHA-256
+    digests. Any other files in *session_dir* are ignored and their names are
+    never recorded. Uploaded media bytes and filesystem paths are excluded from
+    the returned report.
+    """
+    directory = Path(session_dir)
+    if not directory.exists() or not directory.is_dir():
+        return build_upload_integrity_report(
+            session_id=session_id,
+            expected_bytes=expected_bytes,
+            observed_bytes=0,
+            expected_digest=expected_digest,
+            observed_digest=None,
+            failure_reason=failure_reason or "missing_session",
+            max_bytes=max_size,
+        )
+
+    indexed_files: list[Tuple[int, Path]] = []
+    for entry in directory.iterdir():
+        if not entry.is_file():
+            continue
+        match = _CHUNK_FILE_RE.match(entry.name)
+        if match is not None:
+            indexed_files.append((int(match.group(1)), entry))
+
+    indexed_files.sort(key=lambda item: item[0])
+
+    if not indexed_files:
+        missing_indices: list[int] = (
+            list(range(expected_chunks)) if expected_chunks and expected_chunks > 0 else []
+        )
+        return build_upload_integrity_report(
+            session_id=session_id,
+            expected_bytes=expected_bytes,
+            observed_bytes=0,
+            expected_digest=expected_digest,
+            observed_digest=None,
+            failure_reason=failure_reason or "empty_session",
+            missing_chunk_indices=missing_indices,
+            max_bytes=max_size,
+        )
+
+    bounded = resolve_chunk_bytes(chunk_size)
+    combined_hasher = hashlib.sha256()
+    total_observed_bytes = 0
+    chunk_summaries: list[ChunkIntegritySummary] = []
+
+    present_indices = {idx for idx, _ in indexed_files}
+    upper_bound = max(present_indices) + 1
+    if expected_chunks is not None and expected_chunks > upper_bound:
+        upper_bound = expected_chunks
+    missing_indices = [i for i in range(upper_bound) if i not in present_indices]
+
+    for idx, chunk_path in indexed_files:
+        chunk_hasher = hashlib.sha256()
+        chunk_bytes = 0
+        with chunk_path.open("rb") as handle:
+            while True:
+                data = handle.read(bounded)
+                if not data:
+                    break
+                chunk_hasher.update(data)
+                combined_hasher.update(data)
+                chunk_bytes += len(data)
+
+        total_observed_bytes += chunk_bytes
+        c_expected_bytes: Optional[int] = None
+        c_expected_digest: Optional[str] = None
+        if chunk_expectations and idx in chunk_expectations:
+            c_expected_bytes, c_expected_digest = chunk_expectations[idx]
+        c_norm_expected = _normalize_digest(c_expected_digest)
+        c_observed_digest = chunk_hasher.hexdigest()
+
+        chunk_summaries.append(
+            ChunkIntegritySummary(
+                chunk_index=idx,
+                observed_bytes=chunk_bytes,
+                observed_digest=c_observed_digest,
+                expected_bytes=c_expected_bytes,
+                expected_digest=c_norm_expected,
+                byte_count_status=_classify_byte_count_status(
+                    c_expected_bytes, chunk_bytes
+                ),
+                digest_status=_classify_digest_status(
+                    c_norm_expected, c_observed_digest
+                ),
+            )
+        )
+
+    return build_upload_integrity_report(
+        session_id=session_id,
+        expected_bytes=expected_bytes,
+        observed_bytes=total_observed_bytes,
+        expected_digest=expected_digest,
+        observed_digest=combined_hasher.hexdigest(),
+        failure_reason=failure_reason,
+        chunks=chunk_summaries,
+        missing_chunk_indices=missing_indices,
+        max_bytes=max_size,
     )
 
 
 def write_upload_integrity_report(
     report: UploadIntegrityReport,
-    path: Path,
+    destination: Union[str, Path],
 ) -> Path:
-    """Serialize *report* to JSON and write it to *path*.
+    """Persist an ``UploadIntegrityReport`` as canonical JSON to *destination*."""
+    dest = Path(destination)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(report.to_json() + "\n", encoding="utf-8")
+    return dest
 
-    Creates parent directories as needed.  Returns *path*.
+
+# ---------------------------------------------------------------------------
+# Upload session expiry & operator retention preview
+# ---------------------------------------------------------------------------
+
+SESSION_PREFIX = "harpocrates-session-"
+DEFAULT_SESSION_TTL_SECONDS = 3600
+DEFAULT_RETENTION_PREVIEW_LIMIT = 500
+_MAX_RETENTION_PREVIEW_LIMIT = 5000
+_WRITER_MARKER_PREFIX = ".writer-"
+
+# Stores living in this process, so the in-process retention worker can expire
+# sessions through their cancellation handles instead of behind their backs.
+_LIVE_STORES: "weakref.WeakSet[ResumableUploadSessionStore]" = weakref.WeakSet()
+
+
+@dataclass(frozen=True)
+class SessionRetentionPreview:
+    """Read-only operator preview of expired upload sessions and reclaimable bytes."""
+
+    expired_sessions: list[dict[str, Any]]
+    expired_count: int
+    reclaimable_bytes: int
+    active_skipped_count: int
+    active_skipped_bytes: int
+    total_scanned: int
+    ttl_seconds: float
+    limit: int
+
+
+def resolve_session_ttl(explicit: int | float | None = None) -> float:
+    """Resolve the upload session TTL (seconds; 0 disables expiry)."""
+    candidates = [explicit, getattr(_upload_config(), "upload_session_ttl_seconds", None)]
+    if explicit is None and candidates[1] is None:
+        try:
+            from config import load_config
+
+            candidates.append(getattr(load_config(), "upload_session_ttl_seconds", None))
+        except Exception:
+            pass
+    for value in candidates:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if parsed >= 0:
+            return parsed
+    return float(DEFAULT_SESSION_TTL_SECONDS)
+
+
+def _parse_timestamp(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    return None
+
+
+def _create_writer_marker(session_dir: Path) -> Optional[Path]:
+    marker = Path(session_dir) / f"{_WRITER_MARKER_PREFIX}{os.getpid()}-{uuid.uuid4().hex}"
+    try:
+        marker.touch(exist_ok=False)
+    except OSError:
+        return None
+    return marker
+
+
+def _has_active_writer(session_dir: Path, ttl_seconds: float, now: float | None = None) -> bool:
+    """True if a writer marker exists; markers older than the TTL are treated as crashed."""
+    now = time.time() if now is None else now
+    stale_after = ttl_seconds if ttl_seconds > 0 else float(DEFAULT_SESSION_TTL_SECONDS)
+    try:
+        for entry in Path(session_dir).iterdir():
+            if entry.name.startswith(_WRITER_MARKER_PREFIX):
+                try:
+                    if now - entry.stat().st_mtime < stale_after:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
+def get_session_info(session_dir: Path | str, now: float | None = None) -> dict[str, Any]:
+    """Summarise a session directory without reading chunk payloads.
+
+    Only timestamps are read from the manifest: owner, token digests and
+    wrapped keys are never returned.
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(report.to_json(), encoding="utf-8")
-    return path
+    s_dir = Path(session_dir)
+    now = time.time() if now is None else now
+    session_id = s_dir.name[len(SESSION_PREFIX):] if s_dir.name.startswith(SESSION_PREFIX) else s_dir.name
+
+    created_at = updated_at = None
+    try:
+        manifest = json.loads((s_dir / "manifest.json").read_text(encoding="utf-8"))
+        if isinstance(manifest, dict):
+            created_at = _parse_timestamp(manifest.get("created_at"))
+            updated_at = _parse_timestamp(manifest.get("updated_at"))
+    except (OSError, ValueError):
+        pass
+    try:
+        dir_mtime = s_dir.stat().st_mtime
+    except OSError:
+        dir_mtime = now
+    created_at = created_at or dir_mtime
+    updated_at = updated_at or created_at
+
+    chunk_count = 0
+    reclaimable_bytes = 0
+    try:
+        for entry in s_dir.iterdir():
+            try:
+                if entry.is_file():
+                    reclaimable_bytes += entry.stat().st_size
+                    if entry.name.startswith("chunk-"):
+                        chunk_count += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    return {
+        "session_id": session_id,
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "age_seconds": round(max(0.0, now - created_at), 2),
+        "idle_seconds": round(max(0.0, now - updated_at), 2),
+        "chunk_count": chunk_count,
+        "reclaimable_bytes": reclaimable_bytes,
+    }
+
+
+def is_session_expired(
+    session_dir: Path | str,
+    ttl_seconds: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Return whether a session directory has outlived the TTL (age since creation)."""
+    ttl = resolve_session_ttl(ttl_seconds)
+    if ttl <= 0:
+        return False
+    return get_session_info(session_dir, now=now)["age_seconds"] >= ttl
+
+
+def _retention_base(temp_dir: str | Path | None, store: Optional["ResumableUploadSessionStore"]) -> Path:
+    if store is not None:
+        return store.base_dir
+    return Path(resolve_temp_dir(temp_dir) or tempfile.gettempdir())
+
+
+def _stores_for(base: Path, store: Optional["ResumableUploadSessionStore"]) -> list:
+    if store is not None:
+        return [store]
+    return [s for s in list(_LIVE_STORES) if s.base_dir == base]
+
+
+def _session_active(s_dir: Path, session_id: str, stores: list, ttl: float, now: float) -> bool:
+    for s in stores:
+        handle = s.active_handle(session_id)
+        if handle is not None and handle.active_writers > 0:
+            return True
+    return _has_active_writer(s_dir, ttl, now=now)
+
+
+def preview_upload_session_retention(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+) -> SessionRetentionPreview:
+    """List expired sessions and reclaimable bytes. Read-only; scans at most *limit* dirs."""
+    now_ts = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
+    ttl = resolve_session_ttl(ttl_seconds)
+    bounded = max(1, min(int(limit or DEFAULT_RETENTION_PREVIEW_LIMIT), _MAX_RETENTION_PREVIEW_LIMIT))
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+
+    expired: list[dict[str, Any]] = []
+    reclaimable = skipped = skipped_bytes = scanned = 0
+    try:
+        session_dirs = sorted(
+            (e for e in base.iterdir() if e.name.startswith(SESSION_PREFIX) and e.is_dir()),
+            key=lambda d: d.name,
+        )
+    except OSError:
+        session_dirs = []
+
+    for s_dir in session_dirs[:bounded]:
+        scanned += 1
+        info = get_session_info(s_dir, now=now_ts)
+        if ttl <= 0 or info["age_seconds"] < ttl:
+            continue
+        if _session_active(s_dir, info["session_id"], stores, ttl, now_ts):
+            skipped += 1
+            skipped_bytes += info["reclaimable_bytes"]
+        else:
+            expired.append(info)
+            reclaimable += info["reclaimable_bytes"]
+
+    return SessionRetentionPreview(
+        expired_sessions=expired,
+        expired_count=len(expired),
+        reclaimable_bytes=reclaimable,
+        active_skipped_count=skipped,
+        active_skipped_bytes=skipped_bytes,
+        total_scanned=scanned,
+        ttl_seconds=ttl,
+        limit=bounded,
+    )
+
+
+def purge_expired_upload_sessions(
+    *,
+    temp_dir: str | Path | None = None,
+    ttl_seconds: int | float | None = None,
+    now: datetime | float | None = None,
+    store: Optional["ResumableUploadSessionStore"] = None,
+    limit: int | None = DEFAULT_RETENTION_PREVIEW_LIMIT,
+    dry_run: bool = False,
+) -> tuple[int, int, int]:
+    """Delete expired, idle sessions; returns (purged, reclaimed_bytes, active_skipped).
+
+    Sessions with an active writer are never deleted: in-process stores are
+    asked through their cancellation handle (which also evicts the handle),
+    other processes are detected through writer marker files.
+    """
+    preview = preview_upload_session_retention(
+        temp_dir=temp_dir, ttl_seconds=ttl_seconds, now=now, store=store, limit=limit
+    )
+    if dry_run:
+        return preview.expired_count, preview.reclaimable_bytes, preview.active_skipped_count
+
+    base = _retention_base(temp_dir, store)
+    stores = _stores_for(base, store)
+    purged = reclaimed = 0
+    skipped = preview.active_skipped_count
+    for info in preview.expired_sessions:
+        session_id = info["session_id"]
+        owner_store = next((s for s in stores if s.active_handle(session_id) is not None), None)
+        if owner_store is not None:
+            removed = owner_store.expire_session(session_id)
+        else:
+            s_dir = base / f"{SESSION_PREFIX}{session_id}"
+            removed = not _has_active_writer(s_dir, preview.ttl_seconds)
+            if removed:
+                shutil.rmtree(s_dir, ignore_errors=True)
+        if removed:
+            purged += 1
+            reclaimed += info["reclaimable_bytes"]
+        else:
+            skipped += 1
+    return purged, reclaimed, skipped

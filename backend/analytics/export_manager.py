@@ -34,14 +34,25 @@ except ImportError:
 
 
 EXPORT_FORMAT_VERSION = "1.0.0"
-# Alias used by export receipt tests (keeps the receipt_version field stable).
-EXPORT_RECEIPT_VERSION = EXPORT_FORMAT_VERSION
+DELETION_PREVIEW_SCHEMA_VERSION = "1.0.0"
+EXPORT_RECEIPT_VERSION = "receipt-v1"
+EXPORT_POLICY_REVISION_PREFIX = "pol-v1:"
+
+_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 TENANT_EXPORT_MANIFEST_VERSION = "1.0.0"
 MANIFEST_DIGEST_PREFIX = "mft-v1:"
 MANIFEST_DOMAIN_SEPARATOR = "harpocrates-tenant-export-manifest-v1:"
 REDACTION_POLICY_DIGEST_PREFIX = "rpol-v1:"
 REDACTION_POLICY_DOMAIN_SEPARATOR = "harpocrates-redaction-policy-v1:"
-EXPORT_POLICY_REVISION_PREFIX = "pol-v1:"
+
+# Verification-time inspection bounds for tenant export payloads.
+# Compressed exports are base64(gzip(json)); both the encoded payload and the
+# inflated bytes are bounded so a hostile payload cannot serve as a
+# decompression bomb while being inspected for entry-count and leak checks.
+VERIFY_MAX_COMPRESSED_PAYLOAD_CHARS: int = 16 * 1024 * 1024
+VERIFY_MAX_DECOMPRESSED_PAYLOAD_BYTES: int = 32 * 1024 * 1024
+
+_BASE64_PAYLOAD_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 
 # Default upper bound on a single export's date range (90 days in seconds).
 # Requests exceeding this are rejected before any storage access.
@@ -257,9 +268,6 @@ class ExportArtifact:
     receipt: dict[str, Any] | None = None
     # Verifiable tenant data export manifest binding record classes and redaction policy.
     manifest: Optional["TenantExportManifest"] = None
-    # Completion receipt: scope metadata, policy revision, counts, and output digest.
-    # Never contains raw entry values; privacy-safe for client responses.
-    receipt: Optional[dict] = None
 
 
 def _canonical_json(obj: Any) -> str:
@@ -592,6 +600,14 @@ def verify_tenant_export_manifest(
     return (len(errors) == 0, errors)
 
 
+def sanitize_display_label(label: Optional[str]) -> Optional[str]:
+    """Return a bounded, printable display label. Never used for filesystem paths."""
+    if label is None:
+        return None
+    cleaned = "".join(ch for ch in str(label) if ch.isprintable())
+    return cleaned[:128]
+
+
 def resolve_consent_state(entries: List[LogEntry]) -> Tuple[Optional[str], str]:
     """Derive the consent policy revision and state for a set of entries.
 
@@ -779,6 +795,7 @@ class ExportManager:
             else:
                 entries_filtered = list(self._processor._entries[:])
                 entry_source = "processor"
+            candidate_count = len(entries_filtered)
 
             # Apply date-range filter before any other processing.
             if bounded_start is not None:
@@ -786,9 +803,6 @@ class ExportManager:
             if bounded_end is not None:
                 entries_filtered = [e for e in entries_filtered if e.timestamp_epoch_seconds <= bounded_end]
 
-            # Record candidate count after date-range filtering, before any export-safe or limit filtering.
-            # When export_token is not verified, suppress count for privacy.
-            candidate_count: Optional[int] = len(entries_filtered) if export_token_verified else None
             if not policy.include_sampled_out_events:
                 entries_filtered = [e for e in entries_filtered if e.export_safe]
             if validate_log_export_safety is not None:
@@ -815,7 +829,10 @@ class ExportManager:
                 )
             except Exception:
                 return None, "analytics_store_unavailable", 0
-            exported_entries = entries_filtered[:count]
+            exported_entries = sorted(
+                entries_filtered,
+                key=lambda entry: entry.timestamp_epoch_seconds,
+            )[:count]
             consent_revision, consent_state = resolve_consent_state(exported_entries)
             payload_bytes = len(serialized.encode("utf-8"))
             output_digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -851,36 +868,15 @@ class ExportManager:
                 consent_state=consent_state,
                 manifest=manifest,
             )
-            # Build a privacy-safe completion receipt. Never include raw entry values.
-            _req_max: Optional[int] = (
-                requested_max_entries
-                if isinstance(requested_max_entries, int) and not isinstance(requested_max_entries, bool)
-                else None
+            artifact.receipt = self._build_receipt(
+                artifact,
+                policy=policy,
+                entry_source=entry_source,
+                candidate_count=candidate_count,
+                export_token_verified=export_token_verified,
+                requested_max_entries=requested_max_entries,
+                output_digest=output_digest,
             )
-            artifact.receipt = {
-                "receipt_version": EXPORT_RECEIPT_VERSION,
-                "artifact_id": artifact_id,
-                "completed_at_epoch_seconds": artifact.generated_at_epoch_seconds,
-                "scope": {
-                    "entry_source": entry_source,
-                    "requested_max_entries": _req_max,
-                    "candidate_count": candidate_count,
-                    "exported_count": count,
-                    "max_entries": policy.max_artifacts_per_export,
-                    "max_bytes": policy.max_artifact_bytes,
-                    "include_sampled_out_events": policy.include_sampled_out_events,
-                    "export_token_verified": export_token_verified,
-                    "compress": use_compress,
-                    "rollout_phase": rollout_phase,
-                },
-                "policy_revision": export_policy_revision(policy),
-                "consent_policy_revision": consent_revision,
-                "consent_schema_version": CONSENT_SCHEMA_VERSION,
-                "redaction_version": redaction_version,
-                "format_version": artifact.schema_version,
-                "output_digest": "sha256:" + output_digest,
-                "payload_bytes": payload_bytes,
-            }
             if len(self._artifacts) >= self._max_artifacts_memory:
                 if self._artifact_queue:
                     oldest_id = self._artifact_queue.pop(0)
