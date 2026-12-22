@@ -107,7 +107,7 @@ reports key names only.
 | ANALYTICS_MAX_PENDING_NONCES | integer | 16384 | must be positive | Global maximum stored replay-protection nonces across all sessions (last-resort cap) | no | no |
 | ANALYTICS_PERSISTENCE_ENABLED | string |  |  | Enable or disable analytics persistence to durable storage | no | no |
 | ANALYTICS_ROLLOUT | string | RolloutPhase.SHADOW |  | Analytics rollout phase (off, shadow, canary, full) | no | no |
-| ANALYTICS_SAMPLING_RATE | string |  |  | Sampling rate for analytics (0.0 to 1.0) | no | no |
+| ANALYTICS_SAMPLING_RATE | float | 1.0 | finite, 0.0 to 1.0 | Sampling rate for analytics (finite float in [0.0, 1.0]; non-finite or unparseable values fall back to 1.0 with a warning) | no | no |
 | ANALYTICS_SESSION_REPLAY_PROTECTION | string |  |  | Enable or disable analytics session replay protection | no | no |
 | APP_ENV | string | development |  | Application environment (development, production, etc.) | no | no |
 | CORS_ORIGINS | list of strings | http://localhost:5173,http://127.0.0.1:5173 |  | Comma-separated list of allowed CORS origins | no | no |
@@ -157,7 +157,7 @@ reports key names only.
 | REGISTER_API_KEY_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the primary registration API key (ISO-8601) | yes | no |
 | REGISTER_API_KEY_PREVIOUS | string |  |  | Previous API key for proof registration (used during key rotation) | yes | no |
 | REGISTER_API_KEY_PREVIOUS_EXPIRES | datetime string (ISO-8601 with timezone) |  |  | Expiration timestamp for the previous registration API key (ISO-8601) | yes | no |
-| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>) | yes | no |
+| REGISTER_SCOPED_KEYS | string |  |  | Comma-separated list of owner-scoped keys (format: <address>:<token-digest>[:<iso8601-not-after>]) | yes | no |
 | RETENTION_INTERVAL_SECONDS | integer | 3600 | must be positive | Interval between retention worker runs (seconds) | no | no |
 | RETENTION_WORKER_ENABLED | boolean | false |  | Enable or disable the retention worker | no | no |
 | SECURITY_HEADERS_ENABLED | boolean | true |  | Enable or disable security headers (X-Content-Type-Options, etc.) | no | no |

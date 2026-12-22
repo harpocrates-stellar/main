@@ -739,15 +739,20 @@ def create_app() -> Flask:
             # REGISTER_API_KEY_PREVIOUS has its own optional expiry.
             expires = config.register_api_key_expires
             primary_expired = expires is not None and now >= expires
+            entry_expired = (
+                principal is not None
+                and principal.expires_at is not None
+                and now >= principal.expires_at
+            )
             previous_expires = config.register_api_key_previous_expires
-            if primary_expired:
+            if primary_expired or entry_expired:
                 principal = None
             if principal is None and previous_principal is not None and (
                 previous_expires is None or now < previous_expires
             ):
                 principal = previous_principal
             if principal is None:
-                if primary_expired:
+                if primary_expired or entry_expired:
                     return reject(register_auth.REASON_EXPIRED, "API key has expired")
                 return reject(register_auth.REASON_INVALID, "Invalid API key")
 
