@@ -1,4 +1,3 @@
-
 #![cfg(test)]
 
 use super::*;
@@ -103,8 +102,7 @@ fn test_parse_selective_disclosure_inputs_accepts_valid_layout() {
         9,
     );
 
-    let parsed = parse_selective_disclosure_inputs(&env, &inputs)
-        .expect("352-byte selective-disclosure layout should parse");
+    let parsed = parse_selective_disclosure_inputs(&env, &inputs);
 
     assert_eq!(parsed.schema_hash, schema_hash);
     assert_eq!(parsed.issuer_namespace, namespace);
@@ -119,13 +117,21 @@ fn test_parse_selective_disclosure_inputs_accepts_valid_layout() {
 fn test_parse_selective_disclosure_inputs_rejects_invalid_lengths() {
     let env = Env::default();
 
+    let data = [0u8; 704];
     for length in [0usize, 1, 351, 353, 704] {
-        let data = vec![0u8; length];
-        let inputs = Bytes::from_slice(&env, &data);
-
+        let inputs = Bytes::from_slice(&env, &data[..length]);
+        // The production parser rejects a bad length with a typed contract
+        // error (a panic in host-less tests), never by reading out of bounds.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            parse_selective_disclosure_inputs(&env, &inputs);
+        }));
         assert!(
-            parse_selective_disclosure_inputs(&env, &inputs).is_none(),
+            result.is_err(),
             "parser should reject input length {length}"
+        );
+        assert!(
+            !fuzz_parse_selective_disclosure_inputs(&env, &inputs),
+            "fuzz wrapper should reject input length {length}"
         );
     }
 }

@@ -9,7 +9,8 @@ scheme is introduced.
 | Legacy unscoped key | `REGISTER_API_KEY` | any `sourceAddress` (unchanged) |
 | Owner-scoped key | `REGISTER_SCOPED_KEYS` | only proofs whose `sourceAddress` is its owner |
 
-`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>` entries, comma separated.
+`REGISTER_SCOPED_KEYS` is `<G-address>:<sha256-hex>[:<iso8601-not-after>]` entries, comma separated.
+The optional third field sets a per-entry UTC not-after timestamp (ISO-8601 with timezone, e.g. `2026-12-31T23:59:59Z`) so individual owner keys can be retired without rotating the rest.
 Only the SHA-256 **digest** of each token is configured, so a leaked
 environment does not yield a usable credential. `REGISTER_API_KEY_EXPIRES`
 expires every registration credential. With nothing configured the endpoint is
@@ -35,6 +36,20 @@ Auth and the owner check run **before** `@idempotent`. Replays are keyed on the
 request body alone, so running auth after them would let a cached success be
 served to a caller who may not register it. Regression tests cover both an
 unauthenticated caller and a different owner replaying an identical body.
+
+## Reconciliation checkpoint
+
+`registration_reconcile.py` keeps the last trusted ledger out of the request
+path. Its checkpoint records the Stellar network name/passphrase and a
+fingerprint of the current deployment configuration. Checkpoints from another
+network or deployment are refused on load and on write, and a lower ledger is
+rejected, so a restored or stale state directory cannot roll confirmed
+registration state backwards.
+
+The checkpoint is local durable state under
+`HARPOCRATES_REGISTRATION_RECONCILE_DIR`, separate from the idempotency records
+in `idempotency_records`. No request field, credential, or proof material is
+written to it.
 
 ## Privacy
 
