@@ -363,6 +363,12 @@ fn test_dispute_ttl_extension_and_ledger_advancement() {
     assert!(client.get_proof(&proof_id).is_some());
 }
 
+fn setup_env() -> (Env, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    (env, admin)
+}
 
 #[test]
 fn proof_ttl_accepts_minimum_and_maximum() {

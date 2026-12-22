@@ -235,12 +235,12 @@ fn expiry_ttl_max_does_not_overflow() {
     let client = HarpocratesRegistryClient::new(&env, &contract_id);
     let source = Address::generate(&env);
 
-    client.set_proof_ttl(&admin, &u64::MAX);
+    // u64::MAX is no longer a valid TTL (#1759); use the largest accepted value.
+    client.set_proof_ttl(&admin, &MAX_PROOF_TTL_SECS);
     let proof_id = b32(&env, 0x70);
     let rec = client.register_source(&source, &b32(&env, 0x71), &b32(&env, 0x72), &proof_id);
-    // saturating_add(u64::MAX) from 1_000 == u64::MAX
-    assert_eq!(rec.expires_at, u64::MAX);
-    // Still valid since now (1_000) <= u64::MAX
+    assert_eq!(rec.expires_at, ts + MAX_PROOF_TTL_SECS);
+    // Still valid since now (1_000) <= expires_at
     assert_eq!(
         client.get_proof_status(&proof_id),
         ProofVerificationStatus::Valid

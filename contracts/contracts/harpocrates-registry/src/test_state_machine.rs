@@ -1194,7 +1194,13 @@ fn apply_command(fixture: &Fixture, model: &mut Model, command: Command) -> Chec
             }
         }
         Command::SetProofTtl { admin, ttl } => {
-            let expected = model.require_admin(admin);
+            let expected = model.require_admin(admin).and_then(|()| {
+                if ttl == 0 || ttl > MAX_PROOF_TTL_SECS {
+                    Err(RegistryError::InvalidProofTtl)
+                } else {
+                    Ok(())
+                }
+            });
 
             let mut call_args = args(fixture);
             call_args.push_back(fixture.actor(admin).into_val(&fixture.env));
