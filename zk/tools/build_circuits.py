@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence, TextIO
 
+from circuit_input_version import CURRENT_CIRCUIT_VERSION
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LOCK = REPO_ROOT / "zk" / "toolchain.lock.json"
 DEFAULT_MANIFEST = REPO_ROOT / "zk" / "artifacts.manifest.json"
@@ -785,9 +787,17 @@ def _generate_silent_witness(
     toolchain: ToolchainInfo,
     repo_root: Path = REPO_ROOT,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    verifier_scope: str = "0",
+    epoch: int = 0,
 ) -> int:
     if not re.match(r"^[0-9a-fA-F]{64}$", video_hash):
         raise BuildError("video hash must be a 32-byte hex string", exit_code=EXIT_USAGE)
+
+    if not re.match(r"^\d+$", verifier_scope):
+        raise BuildError("verifier_scope must be a non-negative decimal integer", exit_code=EXIT_USAGE)
+
+    if epoch < 0:
+        raise BuildError("epoch must be a non-negative integer", exit_code=EXIT_USAGE)
 
     hi_dec = str(int(video_hash[:32], 16))
     lo_dec = str(int(video_hash[32:], 16))
@@ -809,7 +819,9 @@ def _generate_silent_witness(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
             f'video_hash_hi = "{hi_dec}"\n'
-            f'video_hash_lo = "{lo_dec}"\n',
+            f'video_hash_lo = "{lo_dec}"\n'
+            f'verifier_scope = "{verifier_scope}"\n'
+            f'epoch = "{epoch}"\n',
             encoding="utf-8",
         )
         helper_toml.chmod(0o600)
@@ -822,18 +834,23 @@ def _generate_silent_witness(
         )
         raw_fields = re.findall(r"Field\((-?\d+)\)", proc_helper.stdout + proc_helper.stderr)
         values = [int(value) % BN254_MODULUS for value in raw_fields]
-        if len(values) != 2:
-            raise BuildError(f"Expected 2 Field values from helper, got {len(values)}")
+        if len(values) != 3:
+            raise BuildError(f"Expected 3 Field values from helper, got {len(values)}")
 
         credential_root = f"0x{values[0]:064x}"
         nullifier = f"0x{values[1]:064x}"
+        domain_tag = f"0x{values[2]:064x}"
         circuit_toml.write_text(
             f'credential_secret = "{credential_secret}"\n'
             f'nullifier_secret = "{nullifier_secret}"\n'
             f'video_hash_hi = "{hi_dec}"\n'
             f'video_hash_lo = "{lo_dec}"\n'
             f'credential_root = "{credential_root}"\n'
-            f'nullifier = "{nullifier}"\n',
+            f'nullifier = "{nullifier}"\n'
+            f'verifier_scope = "{verifier_scope}"\n'
+            f'epoch = "{epoch}"\n'
+            f'domain_tag = "{domain_tag}"\n'
+            f'circuit_version = "{CURRENT_CIRCUIT_VERSION}"\n',
             encoding="utf-8",
         )
         circuit_toml.chmod(0o600)
@@ -1176,6 +1193,8 @@ def cmd_generate(
         cli_cred = args.credential_secret or (pos_args[1] if len(pos_args) > 1 else "")
         cli_null = args.nullifier_secret or (pos_args[2] if len(pos_args) > 2 else "")
         output_dir = args.output_dir or (pos_args[3] if len(pos_args) > 3 else None)
+        verifier_scope = args.verifier_scope
+        epoch = args.epoch
 
         if secrets_stdin and (cli_cred or cli_null):
             raise BuildError(
@@ -1205,6 +1224,8 @@ def cmd_generate(
             video_hash=video_hash,
             credential_secret=credential_secret,
             nullifier_secret=nullifier_secret,
+            verifier_scope=verifier_scope,
+            epoch=epoch,
             output_dir=output_dir,
             toolchain=toolchain,
             repo_root=repo_root,

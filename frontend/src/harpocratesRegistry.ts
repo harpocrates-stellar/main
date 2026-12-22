@@ -514,6 +514,60 @@ export async function getOpenDisputeCount(
   return Number(native)
 }
 
+/** Registration-domain bits mirrored from the registry contract's pause keys. */
+const PAUSE_DOMAIN_BITS = [1 << 0, 1 << 1, 1 << 2]
+
+/**
+ * Read the registration pause surface for the banner.
+ *
+ * The contract stores one bounded pause record per registration-domain bit;
+ * a record whose `expires_at` has already elapsed is not a pause, so "paused"
+ * is re-derived locally and a stale record is never shown as an active pause.
+ * Returns the latest expiry (epoch milliseconds) among active pauses.
+ */
+export async function getRegistrationPause(
+  contractId: string,
+  sourceAddress?: string,
+): Promise<{ paused: boolean; expiresAt: number | null }> {
+  const source = requireReadSource(sourceAddress)
+  const server = new rpc.Server(RPC_URL)
+  const account = await server.getAccount(source)
+  const contract = new Contract(contractId)
+  const nowMs = Date.now()
+
+  let paused = false
+  let expiresAt: number | null = null
+  for (const domain of PAUSE_DOMAIN_BITS) {
+    const transaction = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call('get_pause_state' satisfies RegistryMethod, scU32(domain)))
+      .setTimeout(30)
+      .build()
+
+    const simulation = await server.simulateTransaction(transaction)
+    if (rpc.Api.isSimulationError(simulation)) {
+      throw new Error(simulation.error)
+    }
+    if (!rpc.Api.isSimulationSuccess(simulation) && !rpc.Api.isSimulationRestore(simulation)) {
+      continue
+    }
+    const native = simulation.result?.retval ? scValToNative(simulation.result.retval) : null
+    if (native === null || native === undefined) continue
+
+    const expirySeconds = toUnixSeconds((native as Record<string, unknown>).expires_at)
+    if (expirySeconds === null) continue
+    const expiryMs = expirySeconds * 1000
+    if (expiryMs <= nowMs) continue
+
+    paused = true
+    if (expiresAt === null || expiryMs > expiresAt) expiresAt = expiryMs
+  }
+
+  return { paused, expiresAt }
+}
+
 // ---------------------------------------------------------------------------
 // Dispute Workflow (#contracts/DISPUTE.md)
 // ---------------------------------------------------------------------------

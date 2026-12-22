@@ -762,9 +762,10 @@ class SuccessEnvelopeConformanceTest(unittest.TestCase):
         # part of the response.
         import db
 
-        job_id = db.enqueue_job("embed", {"filename": "clip.mp4", "metadata": {"proofId": HEX_32}})
+        job_id, job_token = db.enqueue_job("embed", {"filename": "clip.mp4", "metadata": {"proofId": HEX_32}})
         self.addCleanup(db._JOBS.pop, job_id, None)
-        response = self.client.get(f"/api/jobs/{job_id}")
+        job_headers = {"X-Job-Token": job_token}
+        response = self.client.get(f"/api/jobs/{job_id}", headers=job_headers)
         self.assertEqual(response.status_code, 200)
         body = _get_json(response)
         self.assertIs(body["ok"], True)
@@ -778,7 +779,7 @@ class SuccessEnvelopeConformanceTest(unittest.TestCase):
 
         db._JOBS[job_id]["status"] = "running"
         db.report_job_progress(job_id, "embedding", 50, now=1.0)
-        job = _get_json(self.client.get(f"/api/jobs/{job_id}"))["job"]
+        job = _get_json(self.client.get(f"/api/jobs/{job_id}", headers=job_headers))["job"]
         self.assertEqual(job["progress"], {"phase": "embedding", "percent": 50.0})
 
     def test_request_id_propagates_to_every_json_object_body(self) -> None:

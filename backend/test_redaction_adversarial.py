@@ -109,6 +109,50 @@ class TestLoggingUtilsRedactSensitive(unittest.TestCase):
     def test_WITNESS_uppercase_redacted(self):
         self._assert_redacted("WITNESS", "value")
 
+    # --- compound keys containing a sensitive stem ---
+    def test_compound_sensitive_keys_redacted(self):
+        for key in (
+            "access_token", "refresh_token", "accessToken", "X-Metrics-Token",
+            "token_digest", "api_key", "apiKey", "X-API-Key", "api_key_previous",
+            "client_secret", "secret_value", "db_password", "passwordHash",
+            "db_passwd", "signingKeys", "keyframe_token",
+        ):
+            with self.subTest(key=key):
+                self._assert_redacted(key, _SECRET_PASSWORD)
+
+    def test_nested_compound_keys_redacted(self):
+        data = {"headers": [{"X-Metrics-Token": _JWT_TOKEN, "Accept": "application/json"}]}
+        result = redact_sensitive(data)
+        self.assertEqual(result["headers"][0]["X-Metrics-Token"], REDACTED_VALUE)
+        self.assertEqual(result["headers"][0]["Accept"], "application/json")
+        self.assertNotIn(_JWT_TOKEN, json.dumps(result))
+
+    def test_structured_compound_value_redacted_whole(self):
+        result = redact_sensitive({"api_keys": [_SECRET_PASSWORD], "tokens": {"a": _JWT_TOKEN}})
+        self.assertEqual(result, {"api_keys": REDACTED_VALUE, "tokens": REDACTED_VALUE})
+
+    def test_trace_and_correlation_identifiers_preserved(self):
+        for key in (
+            "request_id", "requestId", "X-Request-ID", "trace_id", "span_id",
+            "parent_span_id", "correlation_id", "X-Correlation-ID",
+            "correlation_id_tag", "request_id_tag", "trace_flags", "traceparent",
+        ):
+            with self.subTest(key=key):
+                self._assert_safe(key, "4bf92f3577b34da6a3ce929d0e0e4736")
+
+    def test_words_that_only_contain_a_stem_preserved(self):
+        for key in ("keyframes", "keyframeInterval", "keyboard_layout", "keywords"):
+            with self.subTest(key=key):
+                self._assert_safe(key, "safe-value")
+
+    def test_presence_flags_preserved(self):
+        for flag in (True, False, None):
+            with self.subTest(flag=flag):
+                self._assert_safe("register_api_key", flag)
+
+    def test_exact_sensitive_keys_redacted_even_as_flags(self):
+        self.assertEqual(redact_sensitive({"token": True}), {"token": REDACTED_VALUE})
+
     # --- safe keys are preserved ---
     def test_protocol_safe(self):
         self._assert_safe("protocol", "harpocrates")
@@ -169,6 +213,22 @@ class TestLoggingUtilsRedactSensitive(unittest.TestCase):
         logged = log_capture.getvalue()
         self.assertNotIn(_JWT_TOKEN, logged)
         self.assertIn("silent", logged)
+
+    def test_log_structured_omits_compound_credentials(self):
+        log_capture = io.StringIO()
+        handler = logging.StreamHandler(log_capture)
+        logger = logging.getLogger("_adv_logging_utils_3_")
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+
+        log_structured(
+            logger, logging.INFO,
+            {"access_token": _JWT_TOKEN, "api_key": _SECRET_PASSWORD, "request_id": "req-1"},
+        )
+        logged = json.loads(log_capture.getvalue())
+        self.assertEqual(logged, {
+            "access_token": REDACTED_VALUE, "api_key": REDACTED_VALUE, "request_id": "req-1",
+        })
 
     def test_log_structured_omits_nested_witness(self):
         log_capture = io.StringIO()

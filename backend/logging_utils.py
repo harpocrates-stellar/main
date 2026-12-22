@@ -20,6 +20,14 @@ SENSITIVE_KEYS = {
     "witness",
 }
 
+# Compound keys (access_token, X-Api-Key, db_password, ...) are matched by stem
+# so new credential names are covered without listing each one.
+SENSITIVE_STEMS = ("key", "passwd", "password", "secret", "token", "witness")
+
+# Ordinary words that merely contain a stem. They are removed before matching,
+# so "keyframes" is safe while "keyframe_token" is still redacted.
+_BENIGN_WORDS = re.compile(r"keyframe|keyboard|keyword")
+
 # Correlation / trace identifiers are intentionally NOT listed here so
 # privacy-safe trace fields (request_id, trace_id, span_id, correlation_id)
 # survive redact_sensitive() when nested inside structured log events.
@@ -39,7 +47,7 @@ def redact_sensitive(value: Any) -> Any:
     if isinstance(value, Mapping):
         redacted = {}
         for key, item in value.items():
-            if _is_sensitive_key(key):
+            if _is_sensitive_key(key, item):
                 redacted[key] = REDACTED_VALUE
             else:
                 redacted[key] = redact_sensitive(item)
@@ -97,14 +105,22 @@ def sanitize_exception(exc: BaseException) -> dict[str, Any]:
 def log_structured(logger: logging.Logger, level: int, event: dict[str, Any]) -> None:
     logger.log(
         level,
-        json.dumps(redact_sensitive(event), separators=(",", ":"), sort_keys=True),
+        # default=str keeps non-JSON values such as datetimes from crashing the caller.
+        json.dumps(redact_sensitive(event), separators=(",", ":"), sort_keys=True, default=str),
     )
 
 
-def _is_sensitive_key(key: object) -> bool:
+def _is_sensitive_key(key: object, value: object = "") -> bool:
     normalized = "".join(
         character
         for character in str(key).lower()
         if character.isalnum()
     )
-    return normalized in SENSITIVE_KEYS or "witness" in normalized
+    if normalized in SENSITIVE_KEYS or "witness" in normalized:
+        return True
+    if value is None or isinstance(value, bool):
+        # Presence flags such as the startup summary's ``register_api_key: true``
+        # say whether a credential is configured and cannot contain one.
+        return False
+    remainder = _BENIGN_WORDS.sub("", normalized)
+    return any(stem in remainder for stem in SENSITIVE_STEMS)

@@ -220,6 +220,73 @@ fn test_revocation_root_emits_event() {
     );
 }
 
+/// Updating the grace window emits its previous value, new value, and admin.
+#[test]
+fn test_revocation_root_grace_window_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    client.init(&admin);
+
+    client.set_revocation_root_grace_window(&admin, &50);
+
+    // events().all() only holds the latest invocation, so inspect it before reading back.
+    let all = env.events().all();
+    let events: std::vec::Vec<_> = all
+        .events()
+        .iter()
+        .filter(|e| {
+            let topics = event_test_utils::symbol_topics(e);
+            topics.len() == 3
+                && topics[0] == "revroot"
+                && topics[1] == "grace"
+                && topics[2] == "set"
+        })
+        .collect();
+    assert_eq!(events.len(), 1, "expected one grace-window event");
+    let soroban_sdk::xdr::ContractEventBody::V0(body) = &events[0].body;
+    // Fourth topic is the admin address (non-symbol, so skipped above).
+    assert_eq!(body.topics.len(), 4);
+    assert_eq!(
+        body.topics[3],
+        soroban_sdk::xdr::ScVal::try_from(&admin).unwrap()
+    );
+    assert_eq!(
+        event_test_utils::event_u32_field(events[0], "previous_grace_ledgers"),
+        Some(DEFAULT_REVOCATION_ROOT_GRACE_LEDGERS)
+    );
+    assert_eq!(
+        event_test_utils::event_u32_field(events[0], "new_grace_ledgers"),
+        Some(50)
+    );
+    assert_eq!(client.get_revocation_root_grace_window(), 50);
+
+    // A second update reports the stored value as the previous one.
+    client.set_revocation_root_grace_window(&admin, &7);
+    let all = env.events().all();
+    let event = all
+        .events()
+        .iter()
+        .find(|e| {
+            event_test_utils::symbol_topics(e)
+                .first()
+                .map(|t| t.as_str())
+                == Some("revroot")
+        })
+        .expect("grace-window event");
+    assert_eq!(
+        event_test_utils::event_u32_field(event, "previous_grace_ledgers"),
+        Some(50)
+    );
+    assert_eq!(
+        event_test_utils::event_u32_field(event, "new_grace_ledgers"),
+        Some(7)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Tests — check_non_revocation (end‑to‑end proof boundary)
 // ---------------------------------------------------------------------------

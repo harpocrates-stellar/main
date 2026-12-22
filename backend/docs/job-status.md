@@ -205,3 +205,61 @@ It is never a Python dict repr. Cross-origin browser clients listed in
 `CORS_EXPOSE_HEADERS` can read it directly with `parseInt` or string comparison.
 The value matches the `id` returned by `db.insert_proof_event` and is identical
 across the synchronous embed response and the async job download response.
+
+## Job capability tokens (`X-Job-Token`)
+
+Every job is bound to an unguessable capability token at creation time.  The
+raw token is returned once in the creation response and never stored; only its
+SHA-256 digest is kept on the job record.
+
+### How it works
+
+When a job is enqueued `enqueue_job` returns `(job_id, job_token)`.  The HTTP
+layer includes `job_token` in the response body:
+
+```json
+{
+  "ok": true,
+  "job_id": 12,
+  "job_token": "dGhpcyBpcyBhIDMyLWJ5dGUgcmFuZG9tIHRva2Vu"
+}
+```
+
+The token is a URL-safe base64-encoded string (no padding) derived from 32
+bytes of cryptographic randomness (256 bits of effective entropy).
+
+### Supplying the token
+
+Pass the token in the `X-Job-Token` request header on every subsequent call:
+
+```
+GET  /api/jobs/<id>           X-Job-Token: <token>
+GET  /api/jobs/<id>/download  X-Job-Token: <token>
+POST /api/jobs/<id>/cancel    X-Job-Token: <token>
+```
+
+### Error behaviour
+
+All three endpoints return **HTTP 404** with error code `not_found` for every
+failure case — unknown job id, absent/empty token, wrong token, or a legacy
+job that pre-dates capability issuance.  The response is identical in all
+cases so callers cannot infer whether the job id exists.
+
+### Migration for existing clients
+
+Jobs created before this feature was deployed carry no stored digest.
+Requests to those jobs return HTTP 404 regardless of any supplied token.
+Clients should re-create any jobs they still need.
+
+Workers that call `enqueue_job` internally (e.g. for `verify_tx`) receive the
+token tuple but may discard it when the job is fire-and-forget and its status
+is never queried via the HTTP API.
+
+### Security notes
+
+- The raw token is never logged, stored in the job record, or included in
+  error responses.
+- The `public_job_view` serialiser strips all underscore-prefixed fields
+  (including `_token_digest`) before returning job state to callers.
+- Token digest comparison uses `hmac.compare_digest` to prevent timing
+  side-channels.

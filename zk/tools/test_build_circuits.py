@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import build_circuits as bc
+from circuit_input_version import CURRENT_CIRCUIT_VERSION
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LOCK_PATH = REPO_ROOT / "zk" / "toolchain.lock.json"
@@ -115,6 +116,29 @@ class TestArgumentParsing:
         assert args.credential_secret == "999"
         assert args.nullifier_secret == "888"
         assert args.output_dir == "/custom/dir"
+        # Default values for new flags
+        assert args.verifier_scope == "0"
+        assert args.epoch == 0
+
+    def test_generate_flags_with_scope_and_epoch(self):
+        parser = bc.create_parser()
+        args = parser.parse_args([
+            "generate",
+            "silent_witness",
+            "--video-hash",
+            "aa" * 32,
+            "--credential-secret",
+            "999",
+            "--nullifier-secret",
+            "888",
+            "--verifier-scope",
+            "42",
+            "--epoch",
+            "5",
+        ])
+        assert args.circuit == "silent_witness"
+        assert args.verifier_scope == "42"
+        assert args.epoch == 5
 
     def test_generate_aggregator(self):
         parser = bc.create_parser()
@@ -381,6 +405,261 @@ class TestPrepareSoroban:
 
 
 # ==============================================================================
+# Generate Silent Witness Tests
+# ==============================================================================
+
+
+class FakeGenerateRunner:
+    """Fake runner for _generate_silent_witness subprocess calls."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.calls: list[list[str]] = []
+        self.helper_output = ""
+        self.tomls: dict[str, str] = {}
+        self._setup_dirs()
+
+    def _setup_dirs(self) -> None:
+        """Create the necessary directory structure."""
+        helper_dir = self.tmp_path / "zk" / "noir" / "silent_witness_helper"
+        circuit_dir = self.tmp_path / "zk" / "noir" / "silent_witness"
+        target_dir = circuit_dir / "target"
+        helper_dir.mkdir(parents=True, exist_ok=True)
+        circuit_dir.mkdir(parents=True, exist_ok=True)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "silent_witness.json").write_text("{}", encoding="utf-8")
+        # Create dummy proof and public_inputs for the final copy step
+        (target_dir / "proof").write_bytes(b"\x00" * 1000)
+        (target_dir / "public_inputs").write_bytes(b"\x00" * 320)
+
+    def __call__(self, cmd, **kwargs):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        cwd = kwargs.get("cwd", "")
+        # The workspace is private and removed afterwards, so snapshot inputs now.
+        prover = Path(cwd) / "Prover.toml" if cwd else None
+        if prover is not None and prover.exists():
+            self.tomls[Path(cwd).name] = prover.read_text(encoding="utf-8")
+
+        if cmd[0] == "nargo":
+            if "--version" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="nargo version = 1.0.0-beta.9\n", stderr="")
+            if "execute" in cmd and "generated_helper" in cmd:
+                # This is the helper execution - return 3 Field values
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=self.helper_output, stderr=""
+                )
+            if "execute" in cmd and "witness" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "check" in cmd or "compile" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "bb":
+            if "--version" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="0.87.0\n", stderr="")
+            if "prove" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "verify" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+class TestGenerateSilentWitness:
+    def test_generate_silent_witness_writes_complete_prover_toml(self, tmp_path: Path):
+        """Test that _generate_silent_witness writes all required public inputs to circuit Prover.toml."""
+        runner = FakeGenerateRunner(tmp_path)
+        # Helper returns 3 values: credential_root, nullifier, domain_tag
+        runner.helper_output = "Field(123456789)\nField(987654321)\nField(1122334455)\n"
+
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        video_hash = "aa" * 32  # 64 hex chars
+        credential_secret = "12345"
+        nullifier_secret = "67890"
+        verifier_scope = "42"
+        epoch = 5
+
+        rc = bc._generate_silent_witness(
+            video_hash=video_hash,
+            credential_secret=credential_secret,
+            nullifier_secret=nullifier_secret,
+            verifier_scope=verifier_scope,
+            epoch=epoch,
+            output_dir=None,
+            toolchain=toolchain,
+            repo_root=tmp_path,
+            runner=runner,
+        )
+
+        assert rc == bc.EXIT_OK
+
+        # Verify helper Prover.toml was written with verifier_scope and epoch
+        helper_content = runner.tomls["silent_witness_helper"]
+        assert 'credential_secret = "12345"' in helper_content
+        assert 'nullifier_secret = "67890"' in helper_content
+        assert 'verifier_scope = "42"' in helper_content
+        assert 'epoch = "5"' in helper_content
+
+        # Verify circuit Prover.toml was written with all required fields
+        circuit_content = runner.tomls["silent_witness"]
+        assert 'credential_secret = "12345"' in circuit_content
+        assert 'nullifier_secret = "67890"' in circuit_content
+        assert 'video_hash_hi = ' in circuit_content
+        assert 'video_hash_lo = ' in circuit_content
+        assert 'credential_root = "0x' in circuit_content
+        assert 'nullifier = "0x' in circuit_content
+        assert 'verifier_scope = "42"' in circuit_content
+        assert 'epoch = "5"' in circuit_content
+        assert 'domain_tag = "0x' in circuit_content
+        assert f'circuit_version = "{CURRENT_CIRCUIT_VERSION}"' in circuit_content
+
+        # The helper ran exactly once (it recomputes the scoped nullifier)
+        helper_calls = [c for c in runner.calls if "generated_helper" in c]
+        assert len(helper_calls) == 1
+
+    def test_generate_silent_witness_default_scope_and_epoch(self, tmp_path: Path):
+        """Test that default verifier_scope=0 and epoch=0 work correctly."""
+        runner = FakeGenerateRunner(tmp_path)
+        runner.helper_output = "Field(123456789)\nField(987654321)\nField(1122334455)\n"
+
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        rc = bc._generate_silent_witness(
+            video_hash="aa" * 32,
+            credential_secret="12345",
+            nullifier_secret="67890",
+            verifier_scope="0",
+            epoch=0,
+            output_dir=None,
+            toolchain=toolchain,
+            repo_root=tmp_path,
+            runner=runner,
+        )
+
+        assert rc == bc.EXIT_OK
+
+        circuit_content = runner.tomls["silent_witness"]
+        assert 'verifier_scope = "0"' in circuit_content
+        assert 'epoch = "0"' in circuit_content
+
+    def test_generate_silent_witness_invalid_verifier_scope(self, tmp_path: Path):
+        """Test that non-numeric verifier_scope is rejected."""
+        runner = FakeGenerateRunner(tmp_path)
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        with pytest.raises(bc.BuildError, match=r"verifier_scope must be a non-negative decimal integer"):
+            bc._generate_silent_witness(
+                video_hash="aa" * 32,
+                credential_secret="12345",
+                nullifier_secret="67890",
+                verifier_scope="abc",
+                epoch=0,
+                output_dir=None,
+                toolchain=toolchain,
+                repo_root=tmp_path,
+                runner=runner,
+            )
+
+    def test_generate_silent_witness_negative_epoch(self, tmp_path: Path):
+        """Test that negative epoch is rejected."""
+        runner = FakeGenerateRunner(tmp_path)
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        with pytest.raises(bc.BuildError, match=r"epoch must be a non-negative integer"):
+            bc._generate_silent_witness(
+                video_hash="aa" * 32,
+                credential_secret="12345",
+                nullifier_secret="67890",
+                verifier_scope="0",
+                epoch=-1,
+                output_dir=None,
+                toolchain=toolchain,
+                repo_root=tmp_path,
+                runner=runner,
+            )
+
+    def test_generate_silent_witness_helper_returns_wrong_count(self, tmp_path: Path):
+        """Test that helper returning wrong number of fields fails."""
+        runner = FakeGenerateRunner(tmp_path)
+        runner.helper_output = "Field(123456789)\nField(987654321)\n"  # Only 2 values
+
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        with pytest.raises(bc.BuildError, match=r"Expected 3 Field values from helper, got 2"):
+            bc._generate_silent_witness(
+                video_hash="aa" * 32,
+                credential_secret="12345",
+                nullifier_secret="67890",
+                verifier_scope="0",
+                epoch=0,
+                output_dir=None,
+                toolchain=toolchain,
+                repo_root=tmp_path,
+                runner=runner,
+            )
+
+    def test_generate_silent_witness_invalid_video_hash(self, tmp_path: Path):
+        """Test that invalid video hash format is rejected."""
+        runner = FakeGenerateRunner(tmp_path)
+        toolchain = bc.ToolchainInfo(
+            expected_nargo="1.0.0-beta.9",
+            expected_bb="0.87.0",
+            actual_nargo="1.0.0-beta.9",
+            actual_bb="0.87.0",
+            proving_scheme="ultra_honk",
+            oracle_hash="keccak",
+        )
+
+        with pytest.raises(bc.BuildError, match=r"video hash must be a 32-byte hex string"):
+            bc._generate_silent_witness(
+                video_hash="not_a_valid_hash",
+                credential_secret="12345",
+                nullifier_secret="67890",
+                verifier_scope="0",
+                epoch=0,
+                output_dir=None,
+                toolchain=toolchain,
+                repo_root=tmp_path,
+                runner=runner,
+            )
+
+
+# ==============================================================================
 # Circuit Build Subprocess Workflow Tests
 # ==============================================================================
 
@@ -627,7 +906,7 @@ class TestStdinProverSecrets:
             if cmd[:3] == ["nargo", "execute", "generated_helper"]:
                 if circuit == "silent_witness":
                     return subprocess.CompletedProcess(
-                        cmd, 0, stdout="Field(11) Field(22)\n", stderr=""
+                        cmd, 0, stdout="Field(11) Field(22) Field(33)\n", stderr=""
                     )
                 fields = " ".join(f"Field({i + 1})" for i in range(16))
                 return subprocess.CompletedProcess(cmd, 0, stdout=fields + "\n", stderr="")
@@ -804,7 +1083,7 @@ def _proof_toolchain() -> bc.ToolchainInfo:
     )
 
 
-def _proof_runner(workdirs: list[str], helper_fields: int = 2, fail_on: str | None = None):
+def _proof_runner(workdirs: list[str], helper_fields: int = 3, fail_on: str | None = None):
     def fake_runner(cmd, **kwargs):
         cwd = Path(kwargs["cwd"])
         workdirs.append(str(cwd))

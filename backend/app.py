@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import tempfile
+from typing import Any
 from workspace import EncryptedWorkspace
 import time
 import uuid
@@ -44,6 +45,9 @@ from errors import (
     NOT_FOUND,
     OVERSIZED_INPUT,
     PAYLOAD_TOO_LARGE,
+    PROOF_GENERATOR_FAILURE,
+    PROOF_MALFORMED_OUTPUT,
+    PROOF_TIMEOUT,
     UPLOAD_TERMINATED_PREMATURELY,
     RATE_LIMITED,
     UNSUPPORTED_INPUT,
@@ -57,6 +61,7 @@ from db import (
     database_url,
     decode_proof_events_cursor,
     find_proof_events_by_video,
+    find_proof_events_by_video_and_proof_id,
     find_proof_events_by_proof_id,
     find_proof_owner,
     find_lineage_by_output_digest,
@@ -75,6 +80,7 @@ from db import (
     enqueue_job,
     get_job,
     cancel_job,
+    verify_job_token,
 )
 try:
     from registration_reconcile import (
@@ -119,6 +125,7 @@ def build_reconcile_batch_report(
 from idempotency import (
     IntentConflictError,
     idempotent,
+    legacy_registration_intent_digest,
     persist_registration_intent,
     registration_intent_digest,
 )
@@ -133,11 +140,18 @@ from retention import init_retention_worker
 from metrics import collector as metrics_collector
 try:
     from noir import (
+        NoirGeneratorFailure,
+        NoirMalformedOutput,
+        NoirTimeoutError,
         configure_noir_timeout,
         generate_aggregated_proof,
         generate_silent_witness,
     )
 except ImportError:
+    class _NoirUnavailable(Exception):
+        """Placeholder so the route ``except`` clauses stay valid without noir."""
+
+    NoirGeneratorFailure = NoirMalformedOutput = NoirTimeoutError = _NoirUnavailable
     configure_noir_timeout = None
     generate_silent_witness = None
     generate_aggregated_proof = None
@@ -745,14 +759,17 @@ def create_app() -> Flask:
                 and now >= principal.expires_at
             )
             previous_expires = config.register_api_key_previous_expires
-            if primary_expired or entry_expired:
+            # Only a token that actually matched an expired credential may learn
+            # that it expired; anything else is indistinguishable from invalid.
+            matched_expired = principal is not None and (primary_expired or entry_expired)
+            if matched_expired:
                 principal = None
             if principal is None and previous_principal is not None and (
                 previous_expires is None or now < previous_expires
             ):
                 principal = previous_principal
             if principal is None:
-                if primary_expired or entry_expired:
+                if matched_expired:
                     return reject(register_auth.REASON_EXPIRED, "API key has expired")
                 return reject(register_auth.REASON_INVALID, "Invalid API key")
 
@@ -1693,13 +1710,16 @@ def create_app() -> Flask:
 
             try:
                 events = []
-                if video_hash:
+                truncated = False
+                if video_hash and proof_id:
+                    # Targeted query on both columns avoids filtering one page and
+                    # missing proofs that fall beyond the default page boundary.
+                    events, truncated = find_proof_events_by_video_and_proof_id(video_hash, proof_id)
+                elif video_hash:
                     events, _ = find_proof_events_by_video(video_hash)
-                    if proof_id:
-                        events = [e for e in events if e.get("proof_id") == proof_id]
                 else:
                     events = find_proof_events_by_proof_id(proof_id)
-                
+
                 if not events:
                     results.append({"videoHash": video_hash, "proofId": proof_id, "status": "not_found", "events": [], "index": idx})
                 else:
@@ -1711,7 +1731,7 @@ def create_app() -> Flask:
                         e.get("tx_status") == "revoked" or e.get("event_type") == "revoke"
                         for e in events
                     )
-                    
+
                     if has_revoked:
                         status = "revoked"
                     elif has_confirmed:
@@ -1720,11 +1740,38 @@ def create_app() -> Flask:
                         status = "failed"
                     else:
                         status = "pending"
-                        
-                    results.append({"videoHash": video_hash, "proofId": proof_id, "status": status, "events": events, "index": idx})
+
+                    result: dict[str, Any] = {
+                        "videoHash": video_hash,
+                        "proofId": proof_id,
+                        "status": status,
+                        "events": events,
+                        "index": idx,
+                    }
+                    if truncated:
+                        result["truncated"] = True
+                    results.append(result)
             except Exception as e:
-                # Catch dependency failure (e.g. database down) gracefully for the batch item
-                results.append({"videoHash": video_hash, "proofId": proof_id, "status": "dependency_failure", "error": str(e), "index": idx})
+                # Catch dependency failure (e.g. database down) gracefully for the batch item.
+                # Log the real exception under the request ID for server-side diagnosis but
+                # never expose raw driver messages or hostnames to callers.
+                log_structured(
+                    LOGGER,
+                    logging.ERROR,
+                    {
+                        "event": "verify_batch_dependency_failure",
+                        "request_id": request_id(),
+                        "index": idx,
+                        "error": redact_sensitive(str(e)),
+                    },
+                )
+                results.append({
+                    "videoHash": video_hash,
+                    "proofId": proof_id,
+                    "status": "dependency_failure",
+                    "error": DEPENDENCY_UNAVAILABLE,
+                    "index": idx,
+                })
 
         return jsonify({"ok": True, "results": results})
 
@@ -1921,8 +1968,20 @@ def create_app() -> Flask:
                 source_address=validated_source_address,
                 contract_id=validated_contract_id,
             )
+            legacy_intent_digest = legacy_registration_intent_digest(
+                video_hash=video_hash,
+                metadata_hash=metadata_hash,
+                proof_id=proof_id,
+                tier=tier,
+                source_address=validated_source_address,
+                contract_id=validated_contract_id,
+            )
             try:
-                persist_registration_intent(normalized_tx_hash, intent_digest)
+                persist_registration_intent(
+                    normalized_tx_hash,
+                    intent_digest,
+                    legacy_intent_digest=legacy_intent_digest,
+                )
             except IntentConflictError:
                 return jsonify({
                     "error": "transaction hash is already bound to a different registration intent",
@@ -1943,7 +2002,7 @@ def create_app() -> Flask:
                         "contract_id": validated_contract_id,
                         "intent_digest": intent_digest,
                     },
-                )
+                )  # token discarded — verify_tx is an internal fire-and-forget job
 
         status = 201 if created else 200
         body = {"ok": True, "db_event": db_event, "created": created}
@@ -2300,6 +2359,26 @@ def create_app() -> Flask:
                 message="invalid Noir prover inputs",
                 status=400,
             )
+        except NoirTimeoutError:
+            return error_response(
+                code=PROOF_TIMEOUT,
+                message="proof generation timed out",
+                status=504,
+            )
+        except NoirMalformedOutput:
+            return error_response(
+                code=PROOF_MALFORMED_OUTPUT,
+                message="proof generator returned unexpected output",
+                status=500,
+            )
+        except NoirGeneratorFailure as exc:
+            # Noir errors carry sanitize_diagnostic_text() output, never raw stderr.
+            app.logger.error("Noir proof generation failed: %s", exc)
+            return error_response(
+                code=PROOF_GENERATOR_FAILURE,
+                message="Noir proof generation failed",
+                status=500,
+            )
         except RuntimeError as exc:
             app.logger.error("Noir proof generation failed: %s", exc, exc_info=True)
             return error_response(
@@ -2310,18 +2389,44 @@ def create_app() -> Flask:
 
         return jsonify({"ok": True, "proof": proof})
 
-    @app.get("/api/jobs/<int:job_id>")
-    def get_job_status(job_id: int):
+    def _job_not_found():
+        """Uniform 404 for unknown job id or wrong capability token.
+
+        Returns the same response body regardless of whether the job id
+        exists, so callers cannot distinguish enumeration from auth failure.
+        Keeps the legacy flat ``{"error": ...}`` shape these routes always used.
+        """
+        return jsonify({"error": "Job not found"}), 404
+
+    def _resolve_job_with_capability(job_id: int):
+        """Return the job dict when the request carries a valid X-Job-Token.
+
+        Returns ``None`` in every other case: unknown id, absent/empty token,
+        wrong token, or a legacy job record that pre-dates capability issuance
+        (no digest stored).  Callers must respond with ``_job_not_found()``.
+        """
+        token = (request.headers.get("X-Job-Token") or "").strip()
+        if not token:
+            return None
         job = get_job(job_id)
         if not job:
-            return jsonify({"error": "Job not found"}), 404
+            return None
+        if not verify_job_token(job, token):
+            return None
+        return job
+
+    @app.get("/api/jobs/<int:job_id>")
+    def get_job_status(job_id: int):
+        job = _resolve_job_with_capability(job_id)
+        if not job:
+            return _job_not_found()
         return jsonify({"ok": True, "job": public_job_view(job)})
 
     @app.get("/api/jobs/<int:job_id>/download")
     def download_job_result(job_id: int):
-        job = get_job(job_id)
+        job = _resolve_job_with_capability(job_id)
         if not job:
-            return jsonify({"error": "Job not found"}), 404
+            return _job_not_found()
         if job.get("purged"):
             return error_response(
                 code=GONE,
@@ -2330,7 +2435,6 @@ def create_app() -> Flask:
             )
         if job["type"] != "embed" or job["status"] != "completed":
             return jsonify({"error": "No output available for download"}), 400
-            
         output_path = get_job_output_path(job_id)
         if not output_path.exists():
             return error_response(
@@ -2338,12 +2442,12 @@ def create_app() -> Flask:
                 message="Job output has been purged",
                 status=410,
             )
-            
+
         result = job.get("result", {})
         etag = result.get("embedded_hash")
         if not etag:
             etag = sha256_file(output_path)
-            
+
         response = send_file(
             output_path,
             mimetype="video/mp4",
@@ -2362,11 +2466,14 @@ def create_app() -> Flask:
             _db_event_header = _format_db_event_header(result["db_event"])
             if _db_event_header:
                 response.headers["X-Harpocrates-Db-Event"] = _db_event_header
-            
+
         return response
 
     @app.post("/api/jobs/<int:job_id>/cancel")
     def cancel_job_endpoint(job_id: int):
+        job = _resolve_job_with_capability(job_id)
+        if not job:
+            return _job_not_found()
         if cancel_job(job_id):
             return jsonify({"ok": True, "message": "Job cancelled"})
         return jsonify({"error": "Job cannot be cancelled or not found"}), 400
@@ -2450,6 +2557,25 @@ def create_app() -> Flask:
                 video_hashes,
                 credential_secret,
                 nullifier_secret,
+            )
+        except NoirTimeoutError:
+            return error_response(
+                code=PROOF_TIMEOUT,
+                message="aggregate proof generation timed out",
+                status=504,
+            )
+        except NoirMalformedOutput:
+            return error_response(
+                code=PROOF_MALFORMED_OUTPUT,
+                message="aggregate proof generator returned unexpected output",
+                status=500,
+            )
+        except NoirGeneratorFailure as exc:
+            app.logger.error("Noir aggregate proof generation failed: %s", exc)
+            return error_response(
+                code=PROOF_GENERATOR_FAILURE,
+                message="Noir aggregate proof generation failed",
+                status=500,
             )
         except (ValueError, RuntimeError) as exc:
             app.logger.error("Noir aggregate proof generation failed: %s", exc, exc_info=True)

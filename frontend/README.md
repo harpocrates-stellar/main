@@ -30,11 +30,20 @@ The checker does not open local `.env` or `.env.local` files.
 The Stellar boundary is split into typed modules:
 
 ```text
-src/stellarTypes.ts       shared registry types and branded hex strings
-src/stellarEncoding.ts    hex and Soroban SCVal conversion helpers
-src/harpocratesRegistry.ts typed HarpocratesRegistry calls
-src/stellar.ts            public facade for app imports
+src/stellarTypes.ts         shared registry types and branded hex strings
+src/stellarEncoding.ts      hex and Soroban SCVal conversion helpers
+src/harpocratesRegistry.ts  typed HarpocratesRegistry calls
+src/transactionVerifier.ts  registration transaction envelope & contract verification
+src/stellar.ts              public facade for app imports
 ```
+
+### Registration transaction verification
+
+`verifyTransactionStatus` and `pollTransactionStatus` (`src/transactionVerifier.ts`, re-exported from `src/stellar.ts`) inspect decoded Stellar `xdr.TransactionEnvelope` payloads rather than scanning raw XDR hex:
+
+- Expects a v1 transaction envelope (`envelopeTypeTx`) containing a single `invokeHostFunction` operation whose host function is `hostFunctionTypeInvokeContract` targeting an `scAddressTypeContract` address.
+- Compares the invoked 32-byte contract address directly against `StrKey.decodeContract(expectedContractId)` in constant time, setting `contractMatch` (`true`/`false`), `invokedContractId`, and `contractVerificationStatus` (`'matched'` | `'mismatch'`).
+- Reports unsupported envelope types (such as `envelopeTypeTxV0` or `envelopeTypeTxFeeBump`), multi-operation transactions, non-invoke-contract operations, and invalid expected contract StrKeys explicitly via `contractVerificationStatus` (`'unsupported_envelope'` | `'multi_operation'` | `'unsupported_operation'` | `'invalid_expected_contract'`) and `contractVerificationReason` while leaving `contractMatch` `undefined` (fail-closed) rather than misreporting them as a contract mismatch.
 
 ## Browser support
 
@@ -123,6 +132,11 @@ All application-owned browser persistence must go through the wrappers in
 Credential or nullifier seeds, proof witnesses, generated proofs, raw private
 inputs, and every other field are prohibited from both `localStorage` and
 `sessionStorage`. Keep secret proof-generation data in memory only.
+
+Credential and nullifier seeds must pass the shared passphrase-strength
+estimator's acceptable threshold (score 2 of 4) before they can be used to
+derive circuit secrets. Seed-to-field derivation remains unchanged for accepted
+seeds.
 
 ### Encrypted credential vault bounds
 

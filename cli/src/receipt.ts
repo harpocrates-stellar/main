@@ -30,6 +30,7 @@ export type VerificationResult =
   | 'not_found'
   | 'network_mismatch'
   | 'contract_mismatch'
+  | 'no_contract_invocation'
   | 'pending'
   | 'failed'
   | 'error'
@@ -94,6 +95,7 @@ function resultLabel(result: VerificationResult): string {
     not_found: '❓ NOT FOUND',
     network_mismatch: '⚠️  NETWORK MISMATCH',
     contract_mismatch: '⚠️  CONTRACT MISMATCH',
+    no_contract_invocation: '⚠️  NO CONTRACT INVOCATION',
     pending: '⏳ PENDING',
     failed: '❌ FAILED',
     error: '❗ ERROR',

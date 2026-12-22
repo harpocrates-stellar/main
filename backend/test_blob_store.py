@@ -300,7 +300,7 @@ class TestBlobStoreSubpathCollection:
 
 
 class TestBlobStoreAtomicWrite:
-    """BlobStore.write goes through a temp file, fsync and os.replace."""
+    """BlobStore.write goes through a temp file, fsync and a no-clobber os.link."""
 
     def test_write_creates_blob_with_owner_only_mode(self, tmp_path: Path) -> None:
         store = _make_store(tmp_path / "blobs")
@@ -315,38 +315,55 @@ class TestBlobStoreAtomicWrite:
         if os.name == "posix":
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
-    def test_overwrite_keeps_owner_only_mode(self, tmp_path: Path) -> None:
-        store = _make_store(tmp_path / "blobs")
+    def test_rewrite_never_replaces_an_existing_blob(self, tmp_path: Path) -> None:
+        root = tmp_path / "blobs"
+        store = _make_store(root)
         path = store.write("blob.bin", b"first")
-        if os.name == "posix":
-            os.chmod(path, 0o644)
 
-        store.write("blob.bin", b"second")
+        assert store.write("blob.bin", b"first") == path
+        with pytest.raises(storage.BlobIntegrityError):
+            store.write("blob.bin", b"second")
 
-        assert path.read_bytes() == b"second"
-        if os.name == "posix":
-            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert path.read_bytes() == b"first"
+        assert sorted(p.name for p in root.iterdir()) == ["blob.bin"]
 
-    def test_write_fsyncs_before_replace(self, tmp_path: Path) -> None:
+    def test_concurrent_creator_wins_and_temp_is_removed(self, tmp_path: Path) -> None:
+        # Simulates another writer creating the blob between the exists-check and link.
+        root = tmp_path / "blobs"
+        store = _make_store(root)
+        real_link = os.link
+
+        def racing_link(src, dst) -> None:
+            Path(dst).write_bytes(b"winner")
+            real_link(src, dst)
+
+        with patch.object(storage.os, "link", racing_link):
+            with pytest.raises(storage.BlobIntegrityError):
+                store.write("blob.bin", b"loser")
+
+        assert (root / "blob.bin").read_bytes() == b"winner"
+        assert sorted(p.name for p in root.iterdir()) == ["blob.bin"]
+
+    def test_write_fsyncs_before_publishing(self, tmp_path: Path) -> None:
         store = _make_store(tmp_path / "blobs")
         calls: list[str] = []
-        real_fsync, real_replace = os.fsync, os.replace
+        real_fsync, real_link = os.fsync, os.link
 
         def tracking_fsync(fd: int) -> None:
             calls.append("fsync")
             real_fsync(fd)
 
-        def tracking_replace(src, dst) -> None:
-            calls.append("replace")
-            real_replace(src, dst)
+        def tracking_link(src, dst) -> None:
+            calls.append("link")
+            real_link(src, dst)
 
         with patch.object(storage.os, "fsync", tracking_fsync), patch.object(
-            storage.os, "replace", tracking_replace
+            storage.os, "link", tracking_link
         ):
             store.write("blob.bin", b"synthetic")
 
-        assert "replace" in calls
-        assert calls.index("fsync") < calls.index("replace")
+        assert "link" in calls
+        assert calls.index("fsync") < calls.index("link")
 
     def test_failed_write_leaves_no_partial_blob_or_temp_file(self, tmp_path: Path) -> None:
         root = tmp_path / "blobs"
@@ -359,17 +376,15 @@ class TestBlobStoreAtomicWrite:
         assert not (root / "blob.bin").exists()
         assert list(root.iterdir()) == []
 
-    def test_failed_replace_keeps_previous_blob_and_removes_temp(self, tmp_path: Path) -> None:
+    def test_failed_publish_leaves_no_blob_and_removes_temp(self, tmp_path: Path) -> None:
         root = tmp_path / "blobs"
         store = _make_store(root)
-        store.write("blob.bin", b"previous-complete-blob")
 
-        with patch.object(storage.os, "replace", side_effect=OSError("synthetic rename failure")):
-            with pytest.raises(OSError, match="synthetic rename failure"):
+        with patch.object(storage.os, "link", side_effect=OSError("synthetic link failure")):
+            with pytest.raises(OSError, match="synthetic link failure"):
                 store.write("blob.bin", b"new-blob")
 
-        assert (root / "blob.bin").read_bytes() == b"previous-complete-blob"
-        assert sorted(p.name for p in root.iterdir()) == ["blob.bin"]
+        assert list(root.iterdir()) == []
 
     def test_temp_file_is_created_in_destination_directory(self, tmp_path: Path) -> None:
         root = tmp_path / "blobs"

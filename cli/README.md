@@ -10,6 +10,13 @@ when omitted, read-only Soroban simulation uses a local placeholder account
 offline-friendly and in CI. When supplied, the explicit address is loaded from
 RPC via `getAccount` as before.
 
+Transaction verification decodes the Stellar transaction envelope XDR and
+checks the contract address of each `INVOKE_HOST_FUNCTION` operation that
+invokes a contract, instead of searching the envelope bytes (which could match
+the same bytes in unrelated arguments). A transaction that invokes a different
+contract is reported as `contract_mismatch`; one with no contract invocation is
+reported as `no_contract_invocation`. Both fail verification with exit code `5`.
+
 ```sh
 node dist/cli.js --version
 # or: node dist/cli.js version

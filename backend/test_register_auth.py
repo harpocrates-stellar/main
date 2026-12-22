@@ -328,6 +328,24 @@ class ScopedRegistrationTest(unittest.TestCase):
         self.assertIn("expired", response.get_json()["error"])
         self.assertEqual(upsert.calls, 0)
 
+    def test_expired_reason_is_not_revealed_to_unmatched_tokens(self) -> None:
+        with client_with(
+            REGISTER_SCOPED_KEYS=self.scoped, REGISTER_API_KEY_EXPIRES="2000-01-01T00:00:00Z"
+        ) as client, UpsertStub() as upsert:
+            response = post(client, token="wrong")
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.get_json()["error"], "Invalid API key")
+        self.assertEqual(upsert.calls, 0)
+
+    def test_expired_reason_is_not_revealed_to_missing_tokens(self) -> None:
+        with client_with(
+            REGISTER_SCOPED_KEYS=self.scoped, REGISTER_API_KEY_EXPIRES="2000-01-01T00:00:00Z"
+        ) as client, UpsertStub() as upsert:
+            response = post(client)
+        self.assertEqual(response.status_code, 401)
+        self.assertNotIn("expired", response.get_json()["error"])
+        self.assertEqual(upsert.calls, 0)
+
     def test_future_expiry_still_accepts(self) -> None:
         with client_with(
             REGISTER_SCOPED_KEYS=self.scoped, REGISTER_API_KEY_EXPIRES="2099-12-31T23:59:59Z"

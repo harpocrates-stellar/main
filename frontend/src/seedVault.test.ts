@@ -8,27 +8,29 @@ describe('fieldSecret', () => {
   })
 
   it('returns a deterministic decimal string for a given label and seed', async () => {
-    const a = await fieldSecret('credential', 'my-secret')
-    const b = await fieldSecret('credential', 'my-secret')
+    const a = await fieldSecret('credential', 'StrongSeed42!')
+    const b = await fieldSecret('credential', 'StrongSeed42!')
     expect(a).toBe(b)
     expect(a).toMatch(/^\d+$/)
   })
 
   it('returns different values for different labels', async () => {
-    const credential = await fieldSecret('credential', 'same-seed')
-    const nullifier = await fieldSecret('nullifier', 'same-seed')
+    const credential = await fieldSecret('credential', 'StrongSeed42!')
+    const nullifier = await fieldSecret('nullifier', 'StrongSeed42!')
     expect(credential).not.toBe(nullifier)
   })
 
   it('returns different values for different seeds', async () => {
-    const a = await fieldSecret('credential', 'seed-a')
-    const b = await fieldSecret('credential', 'seed-b')
+    const a = await fieldSecret('credential', 'StrongSeedA42!')
+    const b = await fieldSecret('credential', 'StrongSeedB42!')
     expect(a).not.toBe(b)
   })
 
   it('never returns zero (maps zero to "1")', async () => {
     const results = await Promise.all(
-      Array.from({ length: 50 }, (_, i) => fieldSecret('credential', `seed-${i}`)),
+      Array.from({ length: 50 }, (_, i) =>
+        fieldSecret('credential', `StrongSeed${i}42!`),
+      ),
     )
     for (const result of results) {
       expect(result).not.toBe('0')
@@ -37,7 +39,7 @@ describe('fieldSecret', () => {
   })
 
   it('returns a value within the BN254 field', async () => {
-    const value = await fieldSecret('credential', 'test-seed')
+    const value = await fieldSecret('credential', 'StrongTestSeed42!')
     const bn = BigInt(value)
     expect(bn).toBeGreaterThan(0n)
     expect(bn).toBeLessThan(
@@ -48,7 +50,12 @@ describe('fieldSecret', () => {
 
 describe('hasSeeds', () => {
   it('returns true when both seeds are non-empty', () => {
-    expect(hasSeeds({ credentialSeed: 'abc', nullifierSeed: 'def' })).toBe(true)
+    expect(
+      hasSeeds({
+        credentialSeed: 'StrongSeed42!',
+        nullifierSeed: 'StrongNullifier42!',
+      }),
+    ).toBe(true)
   })
 
   it('returns false when credential seed is empty', () => {
@@ -64,20 +71,50 @@ describe('hasSeeds', () => {
   })
 
   it('trims whitespace before checking', () => {
-    expect(hasSeeds({ credentialSeed: '   ', nullifierSeed: 'def' })).toBe(false)
-    expect(hasSeeds({ credentialSeed: 'abc', nullifierSeed: '   ' })).toBe(false)
+    expect(hasSeeds({ credentialSeed: '   ', nullifierSeed: 'StrongSeed42!' })).toBe(false)
+    expect(hasSeeds({ credentialSeed: 'StrongSeed42!', nullifierSeed: '   ' })).toBe(false)
+  })
+
+  it('returns false when either seed is below the minimum strength', () => {
+    expect(
+      hasSeeds({ credentialSeed: 'short', nullifierSeed: 'StrongNullifier42!' }),
+    ).toBe(false)
+    expect(
+      hasSeeds({ credentialSeed: 'StrongSeed42!', nullifierSeed: 'short' }),
+    ).toBe(false)
   })
 })
 
 describe('deriveSeeds', () => {
   it('trims whitespace from both seeds', () => {
-    const result = deriveSeeds({ credentialSeed: '  abc  ', nullifierSeed: '  def  ' })
-    expect(result).toEqual({ credentialSeed: 'abc', nullifierSeed: 'def' })
+    const result = deriveSeeds({
+      credentialSeed: '  StrongSeed42!  ',
+      nullifierSeed: '  StrongNullifier42!  ',
+    })
+    expect(result).toEqual({
+      credentialSeed: 'StrongSeed42!',
+      nullifierSeed: 'StrongNullifier42!',
+    })
   })
 
   it('returns the same values when already trimmed', () => {
-    const result = deriveSeeds({ credentialSeed: 'abc', nullifierSeed: 'def' })
-    expect(result).toEqual({ credentialSeed: 'abc', nullifierSeed: 'def' })
+    const result = deriveSeeds({
+      credentialSeed: 'StrongSeed42!',
+      nullifierSeed: 'StrongNullifier42!',
+    })
+    expect(result).toEqual({
+      credentialSeed: 'StrongSeed42!',
+      nullifierSeed: 'StrongNullifier42!',
+    })
+  })
+
+  it('rejects weak seeds', () => {
+    expect(() =>
+      deriveSeeds({
+        credentialSeed: 'short',
+        nullifierSeed: 'StrongNullifier42!',
+      }),
+    ).toThrow('Seeds must meet the minimum passphrase strength')
   })
 })
 

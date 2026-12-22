@@ -201,12 +201,12 @@ describe('shortHash', () => {
 
 describe('fieldSecret', () => {
   it('returns a decimal string', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(result).toMatch(/^\d+$/)
   })
 
   it('returns a non-zero value', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(BigInt(result)).toBeGreaterThan(0n)
   })
 
@@ -220,8 +220,8 @@ describe('fieldSecret', () => {
 
   it('produces different values for different seeds', async () => {
     const [a, b] = await Promise.all([
-      fieldSecret('credential', 'seed-a'),
-      fieldSecret('credential', 'seed-b'),
+      fieldSecret('credential', 'StrongSeedA42!'),
+      fieldSecret('credential', 'StrongSeedB42!'),
     ])
     expect(a).not.toBe(b)
   })
@@ -243,15 +243,34 @@ describe('fieldSecret', () => {
       return value === 0n ? '1' : value.toString(10)
     }
     const vectors: Array<[string, string]> = [
-      ['credential', 'my-secret'],
-      ['nullifier', 'my-secret'],
+      // Accepted seeds only: weak seeds are rejected before derivation (#1737).
+      ['credential', 'same-seed'],
+      ['nullifier', 'same-seed'],
       ['credential', 'same-seed'],
       ['nullifier', 'determinism-test'],
-      ['credential', ''],
+      ['credential', 'StrongSeed42!'],
       ['nullifier', 'ünïcödé seed'],
     ]
     for (const [label, seed] of vectors) {
       expect(await fieldSecret(label, seed)).toBe(reference(label, seed))
+    }
+  })
+
+  it('rejects a weak seed before hashing and accepts the estimator threshold', async () => {
+    const digest = vi.spyOn(crypto.subtle, 'digest')
+    try {
+      await expect(fieldSecret('credential', 'short')).rejects.toMatchObject({
+        name: 'WeakSeedError',
+      })
+      // Other in-flight hashing may call digest; assert the weak seed itself was never hashed.
+      const hashedWeakSeed = digest.mock.calls.some(([, data]) =>
+        new TextDecoder().decode(data as BufferSource).includes('harpocrates:credential:short'),
+      )
+      expect(hashedWeakSeed).toBe(false)
+
+      await expect(fieldSecret('credential', 'seed-0')).resolves.toMatch(/^\d+$/)
+    } finally {
+      digest.mockRestore()
     }
   })
 })

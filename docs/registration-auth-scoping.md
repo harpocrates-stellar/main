@@ -30,6 +30,11 @@ Unchanged responses: `401` with `Authorization header with Bearer token is
 required`, `Invalid API key`, or `API key has expired`; `413` for oversize
 bodies.
 
+The expired reason is returned only when the presented token actually
+matched an expired credential. An unmatched token always gets `Invalid API
+key`, even when the primary or a scoped key is past expiry, so a response
+never reveals that a key exists or has expired.
+
 ## Trust boundary
 
 Auth and the owner check run **before** `@idempotent`. Replays are keyed on the

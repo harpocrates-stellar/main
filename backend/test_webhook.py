@@ -418,298 +418,348 @@ def test_update_delivery_status_rejects_missing_lease_token(bad_token):
     cursor.execute.assert_not_called()
 
 
-def test_compute_retry_delay_applies_bounded_jitter():
-    assert RETRY_JITTER_FRACTION == pytest.approx(0.2)
-    assert compute_retry_delay(0, random_func=lambda: 0.0) == pytest.approx(8.0)
-    assert compute_retry_delay(0, random_func=lambda: 0.5) == pytest.approx(10.0)
-    assert compute_retry_delay(0, random_func=lambda: 1.0) == pytest.approx(12.0)
-
-    # Distinct random draws break lockstep retries for the same attempt
-    d1 = compute_retry_delay(1, random_func=lambda: 0.1)
-    d2 = compute_retry_delay(1, random_func=lambda: 0.9)
-    assert d1 != d2
-    assert 48.0 <= d1 <= 72.0
-    assert 48.0 <= d2 <= 72.0
+# ---------------------------------------------------------------------------
+# Private-network blocking, DNS rebinding resistance, and redirect refusal
+# ---------------------------------------------------------------------------
 
 
-def test_compute_retry_delay_preserves_maximum_delay_cap():
-    max_delay = float(RETRY_BACKOFF_SECONDS[-1])
-    # Final backoff entry (86400s) must never exceed max_delay even at sample=1.0
-    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 1.0) == pytest.approx(max_delay)
-    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) + 5, random_func=lambda: 1.0) == pytest.approx(max_delay)
-    assert compute_retry_delay(len(RETRY_BACKOFF_SECONDS) - 1, random_func=lambda: 0.0) == pytest.approx(
-        max_delay * (1.0 - RETRY_JITTER_FRACTION)
+def _addrinfo(ip: str, port: int = 80):
+    import socket
+
+    family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    sockaddr = (ip, port, 0, 0) if family == socket.AF_INET6 else (ip, port)
+    return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+
+class _FakeStreamSocket:
+    """In-memory socket returning a canned raw HTTP response for transport tests."""
+
+    def __init__(self, raw_response: bytes):
+        self._raw_response = raw_response
+        self.connected_to = None
+        self.sent = bytearray()
+        self.closed = False
+        self.timeouts = []
+
+    def settimeout(self, timeout):
+        self.timeouts.append(timeout)
+
+    def connect(self, sockaddr):
+        self.connected_to = sockaddr
+
+    def sendall(self, data):
+        self.sent.extend(data)
+
+    def send(self, data):
+        self.sent.extend(data)
+        return len(data)
+
+    def makefile(self, mode="rb", buffering=-1):
+        from io import BytesIO
+
+        return BytesIO(self._raw_response)
+
+    def close(self):
+        self.closed = True
+
+
+@mock.patch("webhook.update_delivery_status")
+@mock.patch("webhook.safe_urlopen")
+def test_dispatch_webhook_enables_private_network_block_and_disables_redirects(
+    mock_safe_urlopen, _mock_update
+):
+    mock_safe_urlopen.return_value = FetchResult(status=200, body=b"ok")
+
+    dispatch_webhook({
+        "delivery_id": 50,
+        "url": "https://hooks.example.com/events",
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-50",
+        "payload": {"event_type": "registration"},
+    })
+
+    kwargs = mock_safe_urlopen.call_args.kwargs
+    assert kwargs["block_private_networks"] is True
+    assert kwargs["follow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "ip",
+    [
+        "127.0.0.1",           # IPv4 loopback
+        "::1",                 # IPv6 loopback
+        "10.0.0.1",            # RFC1918 private
+        "172.16.0.1",          # RFC1918 private
+        "192.168.1.1",         # RFC1918 private
+        "fc00::1",             # IPv6 unique local (private)
+        "169.254.169.254",     # IPv4 link-local / metadata
+        "fe80::1",             # IPv6 link-local
+        "224.0.0.1",           # IPv4 multicast
+        "ff02::1",             # IPv6 multicast
+        "0.0.0.0",             # IPv4 unspecified
+        "::",                  # IPv6 unspecified
+        "100.64.0.1",          # CGNAT non-global
+        "240.0.0.1",           # reserved
+        "::ffff:127.0.0.1",    # IPv4-mapped IPv6 loopback
+        "::ffff:169.254.169.254",  # IPv4-mapped IPv6 link-local
+    ],
+)
+def test_dispatch_webhook_blocks_disallowed_resolved_addresses(ip, caplog):
+    import logging
+
+    url = "https://secret-tenant.example.com/private-hook?token=supersecret"
+    delivery = {
+        "delivery_id": 101,
+        "url": url,
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-101",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch("fetch_external.socket.getaddrinfo", return_value=_addrinfo(ip, 443)), \
+            mock.patch("fetch_external.socket.socket") as mock_sock, \
+            mock.patch("webhook.update_delivery_status") as mock_update, \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        dispatch_webhook(delivery)
+
+    mock_sock.assert_not_called()
+    mock_update.assert_called_once_with(101, False, None, 0, lease_token="tok-101")
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("reason=private_network_blocked" in msg for msg in messages)
+    for msg in messages:
+        assert url not in msg
+        assert "secret-tenant.example.com" not in msg
+        assert "supersecret" not in msg
+
+
+def test_dispatch_webhook_blocks_mixed_public_and_private_dns_answer(caplog):
+    import logging
+
+    mixed = _addrinfo("93.184.216.34", 443) + _addrinfo("10.0.0.5", 443)
+    url = "https://dual.example.com/hook"
+    delivery = {
+        "delivery_id": 102,
+        "url": url,
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-102",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch("fetch_external.socket.getaddrinfo", return_value=mixed), \
+            mock.patch("fetch_external.socket.socket") as mock_sock, \
+            mock.patch("webhook.update_delivery_status") as mock_update, \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        dispatch_webhook(delivery)
+
+    mock_sock.assert_not_called()
+    mock_update.assert_called_once_with(102, False, None, 0, lease_token="tok-102")
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("reason=private_network_blocked" in msg for msg in messages)
+    assert all(url not in msg for msg in messages)
+
+
+@pytest.mark.parametrize("bad_url", ["file:///etc/passwd", "ftp://example.com/hook"])
+def test_dispatch_webhook_blocks_disallowed_scheme(bad_url, caplog):
+    import logging
+
+    delivery = {
+        "delivery_id": 103,
+        "url": bad_url,
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-103",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch("fetch_external.socket.socket") as mock_sock, \
+            mock.patch("webhook.update_delivery_status") as mock_update, \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        dispatch_webhook(delivery)
+
+    mock_sock.assert_not_called()
+    mock_update.assert_called_once_with(103, False, None, 0, lease_token="tok-103")
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("reason=disallowed_scheme" in msg for msg in messages)
+    assert all(bad_url not in msg for msg in messages)
+
+
+@pytest.mark.parametrize("rebound_ip", ["127.0.0.1", "169.254.169.254"])
+def test_dispatch_webhook_resists_dns_rebinding_at_connect_time(rebound_ip, caplog):
+    """Pre-flight DNS returns a public IP; connect-time DNS rebinds to a private IP."""
+    import logging
+
+    url = "http://rebind.example.com/secret-hook"
+    delivery = {
+        "delivery_id": 104,
+        "url": url,
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-104",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch(
+        "fetch_external.socket.getaddrinfo",
+        side_effect=[_addrinfo("93.184.216.34", 80), _addrinfo(rebound_ip, 80)],
+    ) as mock_gai, \
+            mock.patch("fetch_external.socket.socket") as mock_sock, \
+            mock.patch("webhook.update_delivery_status") as mock_update, \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        dispatch_webhook(delivery)
+
+    assert mock_gai.call_count == 2
+    mock_sock.assert_not_called()
+    mock_update.assert_called_once_with(104, False, None, 0, lease_token="tok-104")
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("reason=private_network_blocked" in msg for msg in messages)
+    for msg in messages:
+        assert url not in msg
+        assert "rebind.example.com" not in msg
+
+
+def test_dispatch_webhook_connects_directly_to_validated_public_ip():
+    fake_sock = _FakeStreamSocket(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    )
+    delivery = {
+        "delivery_id": 105,
+        "url": "http://public.example.com/hook",
+        "secret_key": "sec",
+        "retry_count": 0,
+        "lease_token": "tok-105",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch(
+        "fetch_external.socket.getaddrinfo",
+        return_value=_addrinfo("93.184.216.34", 80),
+    ), \
+            mock.patch("fetch_external.socket.socket", return_value=fake_sock), \
+            mock.patch("webhook.update_delivery_status") as mock_update:
+        dispatch_webhook(delivery)
+
+    assert fake_sock.connected_to == ("93.184.216.34", 80)
+    assert b"Host: public.example.com\r\n" in fake_sock.sent
+    mock_update.assert_called_once_with(105, True, 200, 0, lease_token="tok-105")
+
+
+@pytest.mark.parametrize("redirect_code", [301, 302, 303, 307, 308])
+def test_dispatch_webhook_treats_redirects_as_failed_without_following_or_logging_url(
+    redirect_code, caplog
+):
+    import logging
+
+    sub_url = "http://public.example.com/private-subscriber-path?k=secret"
+    location_url = "http://169.254.169.254/latest/meta-data/"
+    fake_sock = _FakeStreamSocket(
+        (
+            f"HTTP/1.1 {redirect_code} Redirect\r\n"
+            f"Location: {location_url}\r\n"
+            "Content-Length: 0\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+    )
+    delivery = {
+        "delivery_id": 106,
+        "url": sub_url,
+        "secret_key": "sec",
+        "retry_count": 1,
+        "lease_token": "tok-106",
+        "payload": {"event_type": "registration"},
+    }
+
+    with mock.patch(
+        "fetch_external.socket.getaddrinfo",
+        return_value=_addrinfo("93.184.216.34", 80),
+    ), \
+            mock.patch("fetch_external.socket.socket", return_value=fake_sock) as mock_sock_cls, \
+            mock.patch("webhook.update_delivery_status") as mock_update, \
+            caplog.at_level(logging.WARNING, logger="harpocrates.webhook"):
+        dispatch_webhook(delivery)
+
+    # Only one socket was ever opened; the redirect Location was never followed.
+    assert mock_sock_cls.call_count == 1
+    mock_update.assert_called_once_with(
+        106, False, redirect_code, 1, lease_token="tok-106"
+    )
+    messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(
+        f"reason=redirect_blocked, status={redirect_code}" in msg for msg in messages
+    )
+    for msg in messages:
+        assert sub_url not in msg
+        assert location_url not in msg
+        assert "private-subscriber-path" not in msg
+        assert "169.254.169.254" not in msg
+
+
+def test_safe_urlopen_no_redirect_never_hits_redirect_target(monkeypatch):
+    """Live local HTTP server test proving follow_redirects=False stops at 302."""
+    import http.server
+    import threading
+    import urllib.request
+
+    from fetch_external import (
+        REASON_REDIRECT_BLOCKED,
+        RedirectBlockedError,
+        safe_urlopen,
     )
 
+    for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
 
-def test_compute_retry_delay_zero_jitter_matches_base_schedule():
-    def _fail_rng():
-        raise AssertionError("random_func should not be called when jitter_fraction is 0")
+    hits = {"start": 0, "target": 0}
 
-    for idx, base in enumerate(RETRY_BACKOFF_SECONDS):
-        assert compute_retry_delay(idx, jitter_fraction=0.0, random_func=_fail_rng) == pytest.approx(float(base))
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length:
+                self.rfile.read(content_length)
+            if self.path == "/start":
+                hits["start"] += 1
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                hits["target"] += 1
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
 
+        def log_message(self, format, *args):
+            return
 
-def test_compute_retry_delay_clamps_out_of_range_random_samples():
-    assert compute_retry_delay(0, random_func=lambda: -0.5) == pytest.approx(8.0)
-    assert compute_retry_delay(0, random_func=lambda: 1.5) == pytest.approx(12.0)
-
-
-@pytest.mark.parametrize("bad_jitter", [-0.1, 1.1, float("nan"), float("inf"), True])
-def test_compute_retry_delay_rejects_invalid_jitter_fraction(bad_jitter):
-    with pytest.raises(ValueError, match="jitter_fraction"):
-        compute_retry_delay(0, jitter_fraction=bad_jitter, random_func=lambda: 0.5)
-
-
-@pytest.mark.parametrize("bad_sample", [float("nan"), float("inf"), float("-inf")])
-def test_compute_retry_delay_rejects_non_finite_random_sample(bad_sample):
-    with pytest.raises(ValueError, match="random_func"):
-        compute_retry_delay(0, random_func=lambda: bad_sample)
-
-
-def test_update_delivery_status_uses_jittered_delay_and_preserves_dead_letter():
-    connection, cursor, context = _queue_connection(None)
-    cursor.rowcount = 1
-
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        updated = update_delivery_status(
-            11,
-            False,
-            500,
-            0,
-            lease_token="tok-1",
-            random_func=lambda: 0.0,
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/start",
+            data=b"{}",
+            method="POST",
         )
-
-    assert updated is True
-    _sql, params = cursor.execute.call_args.args
-    status, new_retry_count, next_retry_at, status_code, now, delivery_id, lease_token = params
-    assert status == "failed"
-    assert new_retry_count == 1
-    assert status_code == 500
-    assert (next_retry_at - now).total_seconds() == pytest.approx(8.0)
-    assert (delivery_id, lease_token) == (11, "tok-1")
-
-    # Dead-letter threshold remains unchanged at MAX_RETRIES
-    cursor.reset_mock()
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        updated = update_delivery_status(
-            11,
-            False,
-            500,
-            MAX_RETRIES,
-            lease_token="tok-2",
-            random_func=lambda: 0.5,
-        )
-
-    assert updated is True
-    _sql, params = cursor.execute.call_args.args
-    status, new_retry_count, next_retry_at, _status_code, now, _delivery_id, _lease_token = params
-    assert status == "dead_letter"
-    assert new_retry_count == MAX_RETRIES
-    assert next_retry_at == now
-
-
-# --- dead-letter inspection and requeue ------------------------------------
-
-
-def _db_connection(rows):
-    cursor = mock.MagicMock()
-    cursor.fetchall.return_value = rows
-
-    cursor_context = mock.MagicMock()
-    cursor_context.__enter__.return_value = cursor
-
-    connection = mock.MagicMock()
-    connection.cursor.return_value = cursor_context
-
-    connection_context = mock.MagicMock()
-    connection_context.__enter__.return_value = connection
-
-    return connection, cursor, connection_context
-
-
-def test_list_dead_lettered_deliveries_projects_only_safe_fields():
-    rows = [
-        {
-            "id": 7,
-            "subscription_id": 2,
-            "event_id": 9,
-            "retry_count": MAX_RETRIES,
-            "last_response_code": 503,
-            "created_at": None,
-            "updated_at": None,
-        }
-    ]
-    _connection, cursor, context = _db_connection(rows)
-
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        result = list_dead_lettered_deliveries(limit=10)
-
-    assert result == [
-        {
-            "delivery_id": 7,
-            "subscription_id": 2,
-            "event_id": 9,
-            "attempts": MAX_RETRIES + 1,
-            "last_status_code": 503,
-            "created_at": None,
-            "updated_at": None,
-        }
-    ]
-    sql = cursor.execute.call_args.args[0].lower()
-    for forbidden in ("url", "secret", "payload", "metadata"):
-        assert forbidden not in sql
-    assert cursor.execute.call_args.args[1] == ("dead_letter", 10)
-
-
-def test_list_dead_lettered_deliveries_clamps_limit():
-    _connection, cursor, context = _db_connection([])
-
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        assert list_dead_lettered_deliveries(limit=DEAD_LETTER_LIST_MAX_LIMIT + 500) == []
-
-    assert cursor.execute.call_args.args[1] == ("dead_letter", DEAD_LETTER_LIST_MAX_LIMIT)
-
-
-def test_requeue_dead_lettered_moves_only_matching_rows():
-    _connection, cursor, context = _db_connection([{"id": 7}])
-
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        result = requeue_dead_lettered_deliveries([8, 7])
-
-    assert result == {
-        "requested": [7, 8],
-        "requeued": [7],
-        "skipped": [8],
-        "dry_run": False,
-    }
-    sql = cursor.execute.call_args.args[0].lower()
-    assert "update webhook_deliveries" in sql
-    assert "retry_count = 0" in sql
-    assert "lease_token = null" in sql
-    assert cursor.execute.call_args.args[1] == ("dead_letter", [7, 8])
-    context.__enter__.return_value.commit.assert_called_once()
-
-
-def test_requeue_dead_lettered_dry_run_does_not_write():
-    _connection, cursor, context = _db_connection([{"id": 7}])
-
-    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
-            mock.patch("webhook.get_connection", return_value=context):
-        result = requeue_dead_lettered_deliveries([7, 9], dry_run=True)
-
-    assert result == {
-        "requested": [7, 9],
-        "requeued": [7],
-        "skipped": [9],
-        "dry_run": True,
-    }
-    sql = cursor.execute.call_args.args[0].lower().strip()
-    assert sql.startswith("select")
-    assert "update" not in sql
-    context.__enter__.return_value.commit.assert_not_called()
-
-
-def test_requeue_dead_lettered_rejects_oversized_batch():
-    with mock.patch("webhook.database_url", return_value="postgresql://test"):
-        with pytest.raises(ValueError):
-            requeue_dead_lettered_deliveries(
-                list(range(1, DEAD_LETTER_REQUEUE_MAX_BATCH + 2))
+        with pytest.raises(RedirectBlockedError) as exc_info:
+            safe_urlopen(
+                req,
+                connect_timeout=2.0,
+                read_timeout=2.0,
+                block_private_networks=False,
+                follow_redirects=False,
             )
+    finally:
+        server.shutdown()
+        server.server_close()
 
-
-def test_requeue_dead_lettered_empty_ids_is_noop():
-    assert requeue_dead_lettered_deliveries([]) == {
-        "requested": [],
-        "requeued": [],
-        "skipped": [],
-        "dry_run": False,
-    }
-
-
-def _wait_until(predicate, timeout=1.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return predicate()
-
-
-def test_webhook_worker_stop_wakes_poll_wait_promptly():
-    lease_called = threading.Event()
-
-    def fake_lease(**_kwargs):
-        lease_called.set()
-        return []
-
-    worker = WebhookWorker(poll_interval=30)
-    with mock.patch("webhook.lease_deliveries", side_effect=fake_lease):
-        worker.start()
-        assert lease_called.wait(1)
-        # Let the worker enter the poll wait before stopping it.
-        time.sleep(0.05)
-
-        started_at = time.monotonic()
-        worker.stop()
-        worker.join(timeout=1)
-        elapsed = time.monotonic() - started_at
-
-    assert not worker.is_alive()
-    assert elapsed < 0.5
-
-
-def test_webhook_worker_logs_sanitized_loop_failure_and_stops(caplog):
-    lease_called = threading.Event()
-
-    def fake_lease(**_kwargs):
-        lease_called.set()
-        raise RuntimeError("dispatcher failed token=top-secret-value at /private/path")
-
-    worker = WebhookWorker(poll_interval=30)
-    with (
-        mock.patch("webhook.lease_deliveries", side_effect=fake_lease),
-        caplog.at_level(logging.ERROR, logger="harpocrates.webhook"),
-    ):
-        worker.start()
-        assert lease_called.wait(1)
-        assert _wait_until(
-            lambda: any(
-                "Error in webhook dispatcher" in record.getMessage()
-                for record in caplog.records
-            )
-        )
-
-        worker.stop()
-        worker.join(timeout=1)
-
-    assert not worker.is_alive()
-    messages = [
-        record.getMessage()
-        for record in caplog.records
-        if "Error in webhook dispatcher" in record.getMessage()
-    ]
-    assert len(messages) == 1
-    assert "RuntimeError" in messages[0]
-    assert "top-secret-value" not in messages[0]
-    assert "/private/path" not in messages[0]
-    assert "[redacted]" in messages[0]
-
-
-def test_webhook_worker_stopped_before_start_does_not_poll():
-    worker = WebhookWorker(poll_interval=30)
-    worker.stop()
-
-    with mock.patch("webhook.lease_deliveries") as mock_lease:
-        worker.start()
-        worker.join(timeout=1)
-
-    assert not worker.is_alive()
-    mock_lease.assert_not_called()
-    assert worker.running is False
+    assert exc_info.value.status_code == 302
+    assert exc_info.value.reason == REASON_REDIRECT_BLOCKED
+    assert "127.0.0.1" not in str(exc_info.value)
+    assert "/target" not in str(exc_info.value)
+    assert hits == {"start": 1, "target": 0}

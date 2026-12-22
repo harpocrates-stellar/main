@@ -9,6 +9,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { StrKey } from '@stellar/stellar-sdk'
 import { asHex32 } from './hashing.js'
+import { isHashOutputFormat, resolveHashOutput } from './cli-helpers.js'
 import { createProofManifest, parseManifest, serializeManifest, MAX_MANIFEST_BYTES } from './manifest.js'
 import { validateMetadata, fileHash, canonicalMetadataHash, type HarpocratesMetadata } from './metadata.js'
 import {
@@ -129,6 +130,7 @@ export const VERIFY_EXIT_CODES: Record<string, number> = {
   not_found: EXIT_CODES.NOT_FOUND,
   network_mismatch: EXIT_CODES.NETWORK_MISMATCH,
   contract_mismatch: EXIT_CODES.CONTRACT_MISMATCH,
+  no_contract_invocation: EXIT_CODES.CONTRACT_MISMATCH,
   pending: EXIT_CODES.INCOMPLETE,
   failed: EXIT_CODES.INVALID,
   error: EXIT_CODES.ERROR,
@@ -393,7 +395,7 @@ async function handleHash(flags: Record<string, string>): Promise<void> {
     exit(2, '--file is required for hashing')
   }
 
-  if (outputFormat !== 'text' && outputFormat !== 'json') {
+  if (!isHashOutputFormat(outputFormat)) {
     exit(2, 'invalid --output value: expected "text" or "json"')
   }
 
@@ -414,15 +416,7 @@ async function handleHash(flags: Record<string, string>): Promise<void> {
       bytes = (await stat(filePath)).size
     }
 
-    if (outputFormat === 'json') {
-      printJson({
-        algorithm: 'sha256',
-        digest: hash,
-        bytes,
-      })
-    } else {
-      printText(hash)
-    }
+    printText(resolveHashOutput('sha256', bytes, hash, outputFormat))
   } catch {
     exit(8, 'hashing failed')
   }
@@ -960,7 +954,7 @@ Exit codes:
   2   revoked / usage error
   3   not_found / missing / unknown
   4   network_mismatch
-  5   contract_mismatch
+  5   contract_mismatch / no_contract_invocation
   6   incomplete / pending (offline verification, skipped required checks, or bounded lineage)
   7   invalid / failed (failed transaction, invalid receipt, disputed ancestor, or lineage cycle)
   8   error (malformed input or internal error)

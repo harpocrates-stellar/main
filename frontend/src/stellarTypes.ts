@@ -206,6 +206,7 @@ export type RegistryMethod =
   | 'get_schema'
   | 'get_verifier_state'
   | 'get_open_dispute_count'
+  | 'get_pause_state'
   | 'get_proof'
   | 'verify_proof'
   | 'expire_proof'
