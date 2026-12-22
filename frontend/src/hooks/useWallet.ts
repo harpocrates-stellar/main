@@ -11,7 +11,8 @@
  *
  * Privacy notes:
  *   - `networkMismatch` contains only human-readable network names (e.g.
- *     "Mainnet", "Testnet"); wallet addresses, private keys, and proof bytes
+ *     "Mainnet", "Testnet") or a labelled, bounded custom-network preview for
+ *     unrecognised passphrases; wallet addresses, private keys, and proof bytes
  *     are never included in the mismatch message.
  *   - The watcher is stopped on unmount and on disconnect.
  */
@@ -23,6 +24,22 @@ export type UseWalletReturn = {
   networkMismatch: string | null
   connectWallet: () => Promise<void>
   disconnectWallet: () => void
+}
+
+const WATCHER_UNAVAILABLE_MESSAGE =
+  'Freighter became unavailable. Unlock the extension and reconnect your wallet.'
+const WATCHER_ADDRESS_UNAVAILABLE_MESSAGE =
+  'Freighter did not return a wallet address. Unlock the extension and reconnect.'
+
+type WalletChangeEvent = {
+  address: string
+  networkPassphrase: string
+  error?: unknown
+}
+
+type WalletWatcher = {
+  stop: () => void
+  watch: (callback: (event: WalletChangeEvent) => void) => unknown
 }
 
 export function useWallet(): UseWalletReturn {

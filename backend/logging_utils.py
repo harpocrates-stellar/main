@@ -29,7 +29,7 @@ DIAGNOSTIC_MAX_FRAMES = 20
 
 _PATH_PATTERN = re.compile(r"(?:[A-Za-z]:\\|/)(?:[^\s'\"/\\:]+[/\\])+[^\s'\"/\\:]*")
 _SECRET_PATTERN = re.compile(
-    r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|private[_-]?key|witness)"
+    r"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization|private[_-]?key|witness)[A-Za-z0-9_-]*)"
     r"(\s*[=:]\s*)(\S+)"
 )
 _BEARER_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]+")
@@ -97,25 +97,9 @@ def sanitize_exception(exc: BaseException) -> dict[str, Any]:
 def log_structured(logger: logging.Logger, level: int, event: dict[str, Any]) -> None:
     logger.log(
         level,
-        json.dumps(
-            redact_sensitive(event),
-            separators=(",", ":"),
-            sort_keys=True,
-            default=_json_default,
-        ),
+        # default=str keeps non-JSON values such as datetimes from crashing the caller.
+        json.dumps(redact_sensitive(event), separators=(",", ":"), sort_keys=True, default=str),
     )
-
-
-def _json_default(value: object) -> str:
-    """Serialise values that are not natively JSON serialisable."""
-    for attr in ("isoformat",):
-        method = getattr(value, attr, None)
-        if callable(method):
-            try:
-                return method()
-            except Exception:  # pragma: no cover - defensive
-                pass
-    return str(value)
 
 
 def _is_sensitive_key(key: object) -> bool:

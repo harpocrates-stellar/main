@@ -18,6 +18,7 @@ import type { ChainProofRecord } from '../stellarTypes'
 import type { ProofEvent } from '../types'
 import { ApiClientError, toVerificationErrorCode } from '../services/apiError'
 import { createVerificationRevisionGuard } from '../services/verificationFlow'
+import { CONTRACT_NETWORK_PASSPHRASE } from '../stellar'
 import type { VerificationSharePayload } from '../verificationShareLink'
 
 export type VerificationStatus = 'idle' | 'validating' | 'hashing' | 'verifying' | 'success' | 'error' | 'cancelled'
@@ -35,6 +36,7 @@ export type VerificationErrorCode =
   | 'CANCELLED'
   | 'WALLET_UNAVAILABLE'
   | 'METADATA_ENVELOPE_MISMATCH'
+  | 'SHARE_LINK_MISMATCH'
 
 // 100 MB — frontend guard, consistent with batchVerifier DEFAULT_BATCH_CONFIG
 // (100 MB per-file) and within backend MAX_VIDEO_BYTES (250 MB, backend/config.py).
@@ -55,6 +57,8 @@ const SAFE_MESSAGES: Record<VerificationErrorCode, string> = {
   WALLET_UNAVAILABLE: 'Wallet unavailable. Connect a wallet or try again without wallet lookup.',
   METADATA_ENVELOPE_MISMATCH:
     'Metadata mismatch: the embedded metadata hash does not match the on-chain envelope bound to this proof. Treat this artifact as tampered with.',
+  SHARE_LINK_MISMATCH:
+    'Shared verification link mismatch: one or more identifiers in the link do not match this deployment or the loaded verification record. Do not treat this artifact as confirmed.',
 }
 
 function isAbortError(error: unknown): boolean {
@@ -74,6 +78,17 @@ function normaliseHashForCompare(value: string | null | undefined): string | nul
   if (typeof value !== 'string') return null
   const trimmed = value.trim().toLowerCase()
   return trimmed.length > 0 ? trimmed : null
+}
+
+function formatMismatchFields(fields: string[]): string {
+  if (fields.length <= 1) return fields[0] ?? 'identifiers'
+  if (fields.length === 2) return `${fields[0]} and ${fields[1]}`
+  return `${fields.slice(0, -1).join(', ')}, and ${fields[fields.length - 1]}`
+}
+
+export type SharedVerificationDeployment = {
+  network?: string
+  contractId?: string
 }
 
 function validateFile(file: File): { ok: true } | { ok: false; code: VerificationErrorCode } {
@@ -101,7 +116,10 @@ export type UseVerificationReturn = {
   loadEvents: () => Promise<void>
   cancel: () => void
   retry: () => Promise<void>
-  loadSharedVerification: (payload: VerificationSharePayload) => Promise<void>
+  loadSharedVerification: (
+    payload: VerificationSharePayload,
+    deployment?: SharedVerificationDeployment,
+  ) => Promise<void>
   clear: () => void
 }
 
@@ -165,7 +183,10 @@ export function useVerification(): UseVerificationReturn {
     }
   }, [])
 
-  const loadSharedVerification = useCallback(async (payload: VerificationSharePayload) => {
+  const loadSharedVerification = useCallback(async (
+    payload: VerificationSharePayload,
+    deployment?: SharedVerificationDeployment,
+  ) => {
     abortRef.current?.abort()
     const controller = new AbortController()
     abortRef.current = controller
@@ -176,15 +197,87 @@ export function useVerification(): UseVerificationReturn {
     setStatus('verifying')
     setVerifyResult('Loading the public verification record…')
     try {
+      const configuredNetwork = (deployment?.network ?? CONTRACT_NETWORK_PASSPHRASE).trim()
+      const configuredContractId = (
+        deployment?.contractId ??
+        import.meta.env.VITE_HARPOCRATES_REGISTRY_ID ??
+        ''
+      ).trim()
+      const payloadNetwork = payload.network.trim()
+      const payloadContractId = payload.contractId.trim()
+
+      const deploymentMismatches: string[] = []
+      if (configuredNetwork && payloadNetwork !== configuredNetwork) {
+        deploymentMismatches.push('network')
+      }
+      if (payloadContractId && payloadContractId !== configuredContractId) {
+        deploymentMismatches.push('contract ID')
+      }
+
+      if (deploymentMismatches.length > 0) {
+        const verb = deploymentMismatches.length === 1 ? 'does' : 'do'
+        setEvents([])
+        setChainProof(null)
+        setStatus('error')
+        setErrorCode('SHARE_LINK_MISMATCH')
+        setVerifyResult(
+          `Shared verification link mismatch: the link's ${formatMismatchFields(deploymentMismatches)} ${verb} not match this deployment. Do not treat this artifact as confirmed.`,
+        )
+        return
+      }
+
       const { fetchProofEventsByVideo, getOnChainProof } = await import('../services/verificationService')
       if (controller.signal.aborted || !revisionGuardRef.current.isCurrent(revision)) return
+
       const [dbMatches, onChain] = await Promise.all([
         fetchProofEventsByVideo(payload.videoHash, controller.signal),
         getOnChainProof(payload.videoHash),
       ])
       if (controller.signal.aborted || !revisionGuardRef.current.isCurrent(revision)) return
+
+      const expectedVideoHash = normaliseHashForCompare(payload.videoHash)
+      const expectedProofId = normaliseHashForCompare(payload.proofId)
+      const expectedMetadataHash = normaliseHashForCompare(payload.metadataHash)
+
+      const recordMismatches: string[] = []
+      if (onChain) {
+        const chainVideoHash = normaliseHashForCompare(onChain.videoHash)
+        if (expectedVideoHash && chainVideoHash && chainVideoHash !== expectedVideoHash) {
+          recordMismatches.push('video hash')
+        }
+      }
+
+      if (expectedProofId) {
+        const chainProofId = normaliseHashForCompare(onChain?.proofId)
+        const eventProofIds = dbMatches
+          .map((event) => normaliseHashForCompare(event.proof_id))
+          .filter((id): id is string => id !== null)
+        const chainProofDisagrees = chainProofId !== null && chainProofId !== expectedProofId
+        const dbProofDisagrees = eventProofIds.length > 0 && !eventProofIds.includes(expectedProofId)
+        if (chainProofDisagrees || dbProofDisagrees) {
+          recordMismatches.push('proof ID')
+        }
+      }
+
+      if (expectedMetadataHash && onChain) {
+        const chainMetadataHash = normaliseHashForCompare(onChain.metadataHash)
+        if (chainMetadataHash !== expectedMetadataHash) {
+          recordMismatches.push('metadata hash')
+        }
+      }
+
       setEvents(dbMatches)
       setChainProof(onChain)
+
+      if (recordMismatches.length > 0) {
+        setStatus('error')
+        setErrorCode('SHARE_LINK_MISMATCH')
+        setVerifyResult(
+          `Shared verification link mismatch: the loaded verification record disagrees with the link's ${formatMismatchFields(recordMismatches)}. Do not treat this artifact as confirmed.`,
+        )
+        return
+      }
+
       setVerifyResult(
         dbMatches.length > 0 || onChain
           ? 'Public verification record loaded. Confirm the embedded artifact before treating it as authentic.'
@@ -287,13 +380,12 @@ export function useVerification(): UseVerificationReturn {
       // Compare the on-chain metadata envelope (if bound) with the extracted
       // metadata hash. An absent envelope is not an error and preserves the
       // existing behaviour. A mismatch is a distinct, tamper-signalling error.
-      const proofId = onChain?.proofId ?? undefined
-      const envelopeKey = proofId ?? onChain?.videoHash ?? null
-      const envelope = envelopeKey
+      const proofId = onChain?.proofId
+      const envelope = proofId
         ? await (async () => {
             try {
               const { getMetadataEnvelope } = await import('../services/verificationService')
-              return await getMetadataEnvelope(envelopeKey)
+              return await getMetadataEnvelope(proofId)
             } catch {
               // Envelope read failure must not mask a confirmed result; treat as
               // "no envelope" and let the rest of the flow report as usual.
@@ -311,10 +403,13 @@ export function useVerification(): UseVerificationReturn {
       }
 
       if (envelope) {
+        const extractedHash = normaliseHashForCompare(extractResult.metadataHash)
         const chainHash = normaliseHashForCompare(onChain?.metadataHash)
         const envelopeHash = normaliseHashForCompare(envelope.metadataHash)
-        // Flag a mismatch when the on-chain record contradicts the bound envelope.
-        if (chainHash && envelopeHash && chainHash !== envelopeHash) {
+        // Flag a mismatch when either the extracted metadata or the on-chain
+        // record contradicts the bound envelope; a missing side is not compared.
+        const contradicts = (hash: string | null | undefined) => !!hash && hash !== envelopeHash
+        if (envelopeHash && (contradicts(extractedHash) || contradicts(chainHash))) {
           setStatus('error')
           setErrorCode('METADATA_ENVELOPE_MISMATCH')
           setVerifyResult(SAFE_MESSAGES.METADATA_ENVELOPE_MISMATCH)
@@ -384,22 +479,102 @@ export function useVerification(): UseVerificationReturn {
     }
   }, [])
 
-  const verifyEvidence = useCallback(async (file: File | null, walletAddress?: string) => {
-    if (!file) {
+  /**
+   * Local-only verification: hash + extract + structural/binding checks.
+   * Never touches verificationService (no stego API, no NeonDB, no RPC), never
+   * queries events or chain state, and never produces a trust confirmation.
+   */
+  const runOfflineVerify = useCallback(async (file: File, seq: number, signal: AbortSignal) => {
+    // Validate synchronously before any expensive work
+    const validated = validateFile(file)
+    if (!validated.ok) {
+      if (!revisionGuardRef.current.isCurrent(seq)) return
+      setStatus('error')
+      setErrorCode(validated.code)
+      setVerifyResult(SAFE_MESSAGES[validated.code])
+      // keep hash empty so UI does not show stale hash for rejected input
       return
     }
-    // Offline mode is a separate code path that never touches the network.
-    if (offlineRef.current) {
-      abortRef.current?.abort()
-      abortRef.current = null
-      const revision = revisionGuardRef.current.next()
-      const { runOfflineVerification } = await import('../offlineVerification')
-      const result = await runOfflineVerification(file)
-      if (!revisionGuardRef.current.isCurrent(revision)) return
-      setVerifyHash(result.videoHash)
-      setVerifyResult(result.message)
-      setStatus(result.ok ? 'success' : 'error')
-      setErrorCode(result.ok ? null : result.code)
+
+    setStatus('hashing')
+    setErrorCode(null)
+    setVerifyResult('Hashing evidence locally…')
+    setChainProof(null)
+    setEvents([])
+
+    let videoHash: string
+    try {
+      const { sha256 } = await import('../utils')
+      // Allow early abort before reading
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      const buffer = await file.arrayBuffer()
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      videoHash = await sha256(buffer)
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      if (!revisionGuardRef.current.isCurrent(seq)) return
+      setVerifyHash(videoHash)
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) {
+        if (!revisionGuardRef.current.isCurrent(seq)) return
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(SAFE_MESSAGES.CANCELLED)
+        return
+      }
+      if (!revisionGuardRef.current.isCurrent(seq)) return
+      setStatus('error')
+      setErrorCode('INVALID_EVIDENCE')
+      setVerifyResult(SAFE_MESSAGES.INVALID_EVIDENCE)
+      return
+    }
+
+    setStatus('verifying')
+    setVerifyResult('Inspecting evidence locally…')
+
+    try {
+      const { verifyOffline } = await import('../offlineVerification')
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      const result = await verifyOffline(file, { signal })
+      if (!revisionGuardRef.current.isCurrent(seq)) return
+
+      if (result.outcome === 'cancelled') {
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(result.message)
+        return
+      }
+      if (result.outcome === 'verified-local') {
+        setStatus('success')
+        setErrorCode(null)
+        setVerifyResult(result.message)
+        return
+      }
+      if (result.errorCode) {
+        setStatus('error')
+        setErrorCode(result.errorCode)
+        setVerifyResult(result.message)
+        return
+      }
+      setStatus('error')
+      setErrorCode('VERIFICATION_FAILED')
+      setVerifyResult(SAFE_MESSAGES.VERIFICATION_FAILED)
+    } catch (error) {
+      if (isAbortError(error) || signal.aborted) {
+        if (!revisionGuardRef.current.isCurrent(seq)) return
+        setStatus('cancelled')
+        setErrorCode('CANCELLED')
+        setVerifyResult(SAFE_MESSAGES.CANCELLED)
+        return
+      }
+      if (!revisionGuardRef.current.isCurrent(seq)) return
+      setStatus('error')
+      setErrorCode('DEPENDENCY_UNAVAILABLE')
+      setVerifyResult(SAFE_MESSAGES.DEPENDENCY_UNAVAILABLE)
+    }
+  }, [])
+
+  const verifyEvidence = useCallback(async (file: File | null, walletAddress?: string) => {
+    if (!file) {
       return
     }
     abortRef.current?.abort()
@@ -407,8 +582,13 @@ export function useVerification(): UseVerificationReturn {
     abortRef.current = controller
     const seq = revisionGuardRef.current.next()
     lastFileRef.current = { file, wallet: walletAddress }
-    await runVerify(file, walletAddress, seq, controller.signal)
-  }, [runVerify])
+    // Offline mode is a separate code path that never touches the network.
+    if (offlineRef.current) {
+      await runOfflineVerify(file, seq, controller.signal)
+    } else {
+      await runVerify(file, walletAddress, seq, controller.signal)
+    }
+  }, [runVerify, runOfflineVerify])
 
   const retry = useCallback(async () => {
     const last = lastFileRef.current
@@ -417,8 +597,13 @@ export function useVerification(): UseVerificationReturn {
     const controller = new AbortController()
     abortRef.current = controller
     const seq = revisionGuardRef.current.next()
-    await runVerify(last.file, last.wallet, seq, controller.signal)
-  }, [runVerify])
+    // Retrying in offline mode must stay local and never upload the evidence.
+    if (offlineRef.current) {
+      await runOfflineVerify(last.file, seq, controller.signal)
+    } else {
+      await runVerify(last.file, last.wallet, seq, controller.signal)
+    }
+  }, [runVerify, runOfflineVerify])
 
   // Abort any in-flight work on unmount.
   useEffect(() => {
