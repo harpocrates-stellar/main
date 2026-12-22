@@ -176,6 +176,10 @@ def persist_registration_intent(
     return normalized_digest
 
 
+class RetryableOperationalError(RuntimeError):
+    """Operational outage (e.g. chain RPC unavailable): never cached as a result (#1541)."""
+
+
 # Table: idempotency_records
 # Columns:
 #   id SERIAL PRIMARY KEY
@@ -237,10 +241,11 @@ def create_idempotency_record(
 ) -> Tuple[int, str]:
     """Insert a new idempotency record with status PENDING.
 
-    Returns (record_id, status). If a record already exists, returns its id and current status.
-    A stale PENDING record whose lock has expired is reclaimed for this caller
-    (status returned as PENDING with the reclaimed id), so a replacement worker
-    can retry after the original worker vanished.
+    Returns (record_id, status). "PENDING" means this caller owns the lock: the
+    row was just inserted, or a stale PENDING lock was reclaimed for it so a
+    replacement worker can retry after the original worker vanished. A live
+    PENDING lock held by another caller is reported as "IN_PROGRESS". Otherwise
+    the existing record's status is returned.
     """
     if expires_at is None:
         expires_at = _default_expiry()
@@ -252,12 +257,15 @@ def create_idempotency_record(
                 INSERT INTO idempotency_records (request_digest, request_type, expires_at, status)
                 VALUES (%s, %s, %s, 'PENDING')
                 ON CONFLICT (request_digest, request_type) DO UPDATE SET status = idempotency_records.status
-                RETURNING id, status;
+                RETURNING id, status, (xmax = 0) AS inserted;
                 """,
                 (request_digest, request_type, expires_at),
             )
             row = cur.fetchone()
             record_id, status = int(row["id"]), row["status"]
+            if row.get("inserted"):
+                conn.commit()
+                return record_id, "PENDING"
 
             if status == "PENDING":
                 # Reclaim only if the existing lock is stale. Conditional UPDATE
@@ -275,9 +283,17 @@ def create_idempotency_record(
                 if reclaimed is not None:
                     conn.commit()
                     return record_id, "PENDING"
+                conn.commit()
+                return record_id, "IN_PROGRESS"
 
             conn.commit()
             return record_id, status
+
+
+def _lock_expired(record: dict) -> bool:
+    """True when a PENDING record's lock has passed expires_at (eligible for reclaim)."""
+    expires_at = record.get("expires_at")
+    return isinstance(expires_at, datetime.datetime) and expires_at <= _now()
 
 
 def get_idempotency_record(request_digest: str, request_type: str) -> Optional[dict]:
@@ -383,6 +399,70 @@ def clear_idempotency_record(record_id: int) -> None:
                 (record_id,),
             )
             conn.commit()
+
+
+EXPIRED_IDEMPOTENCY_PREDICATE_SQL = "status != 'PENDING' AND expires_at <= now()"
+IDEMPOTENCY_PURGE_BATCH_DEFAULT_SIZE = 100
+IDEMPOTENCY_PURGE_BATCH_MAX_SIZE = 5000
+
+
+def count_expired_idempotency_records() -> int:
+    """Return how many non-pending idempotency records are eligible for purge.
+
+    Read-only; shares ``EXPIRED_IDEMPOTENCY_PREDICATE_SQL`` with
+    ``purge_expired_idempotency_records`` so dry-run counts match real purges.
+    """
+    if not _db_available():
+        return 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT count(*) AS expired
+                FROM idempotency_records
+                WHERE {EXPIRED_IDEMPOTENCY_PREDICATE_SQL};
+                """
+            )
+            row = cur.fetchone()
+    return int(row["expired"]) if row else 0
+
+
+def purge_expired_idempotency_records(
+    batch_size: int = IDEMPOTENCY_PURGE_BATCH_DEFAULT_SIZE,
+) -> int:
+    """Delete expired non-pending idempotency records in a bounded batch.
+
+    PENDING records are never deleted here so active or reclaimable locks
+    remain governed by the lock-reclaim path. Returns the number of rows
+    deleted in this batch.
+    """
+    if not _db_available():
+        return 0
+    bounded_batch = max(1, min(int(batch_size), IDEMPOTENCY_PURGE_BATCH_MAX_SIZE))
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                WITH expired AS (
+                    SELECT id
+                    FROM idempotency_records
+                    WHERE {EXPIRED_IDEMPOTENCY_PREDICATE_SQL}
+                    ORDER BY id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                ), deleted AS (
+                    DELETE FROM idempotency_records
+                    USING expired
+                    WHERE idempotency_records.id = expired.id
+                    RETURNING idempotency_records.id
+                )
+                SELECT count(*) AS deleted FROM deleted;
+                """,
+                (bounded_batch,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return int(row["deleted"]) if row else 0
 
 
 def _extract_identity_tier() -> Optional[str]:
@@ -499,9 +579,11 @@ def idempotent(request_type: str):
     ``Idempotency-Key`` header is supplied, the key is bound to the canonical
     digest and identity tier; reusing the key with a changed tier or payload
     returns 409 Conflict without invoking the handler. Completed records replay
-    the stored JSON body and HTTP status. Pending records return 409. When
-    DATABASE_URL is unset (local/unit tests), the decorator is a no-op so
-    callers still rely on semantic upsert idempotency in the register path.
+    the stored JSON body and HTTP status. Pending records return 409 unless
+    their lock has expired, in which case a replacement worker reclaims and
+    processes the request. When DATABASE_URL is unset (local/unit tests), the
+    decorator is a no-op so callers still rely on semantic upsert idempotency
+    in the register path.
     """
 
     def decorator(func):
@@ -520,7 +602,7 @@ def idempotent(request_type: str):
             )
 
             record = get_idempotency_record(lookup_digest, request_type)
-            if record:
+            if record and not (record.get("status") == "PENDING" and _lock_expired(record)):
                 return _replay_stored(
                     record,
                     binding_digest=binding_digest if idem_key is not None else None,

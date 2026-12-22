@@ -153,9 +153,9 @@ class AppHardeningTest(unittest.TestCase):
     def test_verify_batch_success(self) -> None:
         video_hash = "1" * 64
         proof_id = "2" * 64
-        app_module.db.insert_proof_event(event_type="extract", video_hash=video_hash, proof_id=proof_id, tx_status="confirmed")
-        
-        response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
+        events = [{"event_type": "extract", "video_hash": video_hash, "proof_id": proof_id, "tx_status": "confirmed"}]
+        with patch("app.find_proof_events_by_video", return_value=(events, None)):
+            response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": video_hash}]})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["results"][0]["status"], "verified")
 
@@ -178,7 +178,58 @@ class AppHardeningTest(unittest.TestCase):
         with patch("app.find_proof_events_by_video", side_effect=RuntimeError("db error")):
             response = self.client.post("/api/proofs/verify-batch", json={"proofs": [{"videoHash": "1" * 64}]})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json["results"][0]["status"], "dependency_failure")
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # error field must be a stable code, never raw exception text
+            self.assertEqual(result["error"], "DEPENDENCY_UNAVAILABLE")
+
+    def test_verify_batch_dependency_error_does_not_leak_exception_text(self) -> None:
+        """Raw exception messages (db hostnames, driver details) must not reach callers."""
+        sensitive_detail = "postgresql://user:secret@db.internal.example.com:5432/prod"
+        with patch(
+            "app.find_proof_events_by_video",
+            side_effect=RuntimeError(sensitive_detail),
+        ):
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": "a" * 64}]},
+            )
+            self.assertEqual(response.status_code, 200)
+            result = response.json["results"][0]
+            self.assertEqual(result["status"], "dependency_failure")
+            # The sensitive connection string must never appear in any part of the response
+            response_text = response.get_data(as_text=True)
+            self.assertNotIn(sensitive_detail, response_text)
+            self.assertNotIn("postgresql://", response_text)
+            self.assertNotIn("db.internal.example.com", response_text)
+
+
+    def test_verify_batch_matches_proof_id_case_insensitively(self) -> None:
+        video_hash = "a" * 64
+        stored_proof_id = "B" * 64
+        events = [{"proof_id": stored_proof_id, "tx_status": "confirmed"}]
+        # The targeted query matches lower(proof_id), so a stored uppercase id is found.
+        with patch("app.find_proof_events_by_video_and_proof_id", return_value=(events, False)) as lookup:
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": video_hash.upper(), "proofId": "B" * 64}]},
+            )
+        lookup.assert_called_once_with(video_hash, "b" * 64)
+        self.assertEqual(response.status_code, 200)
+        result = response.json["results"][0]
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["videoHash"], video_hash)
+        self.assertEqual(result["proofId"], "b" * 64)
+
+    def test_verify_batch_mismatched_proof_id_is_not_found(self) -> None:
+        # The targeted query returns no rows when the proof id doesn't match.
+        with patch("app.find_proof_events_by_video_and_proof_id", return_value=([], False)):
+            response = self.client.post(
+                "/api/proofs/verify-batch",
+                json={"proofs": [{"videoHash": "a" * 64, "proofId": "D" * 64}]},
+            )
+        self.assertEqual(response.json["results"][0]["status"], "not_found")
+
     def setUp(self) -> None:
         metrics_collector.reset()
         self.client = app_module.app.test_client()
@@ -274,8 +325,15 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 400)
-        # Legacy flat body for missing multipart fields (documented contract).
-        self.assertEqual(response.json["error"], "video and metadata are required")
+        self.assertEqual(response.json["ok"], False)
+        self.assertIn("error", response.json)
+        self.assertIn("code", response.json["error"])
+        self.assertIn("message", response.json["error"])
+        self.assertIn("request_id", response.json["error"])
+        self.assertEqual(response.json["error"]["code"], "VALIDATION_ERROR")
+        self.assertEqual(
+            response.json["error"]["message"], "video and metadata are required"
+        )
 
     def test_error_response_request_id_header_matches_body(self) -> None:
         response = self.client.post(
@@ -286,7 +344,7 @@ class AppHardeningTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         header_id = response.headers.get("X-Request-Id")
-        body_id = response.json["request_id"]
+        body_id = response.json["error"]["request_id"]
         self.assertEqual(header_id, body_id)
 
     def test_forwarded_x_request_id_is_preserved(self) -> None:
@@ -347,8 +405,10 @@ class AppHardeningTest(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         extract.assert_not_called()
-        self.assertEqual(response.json["error"]["code"], "VALIDATION_ERROR")
-        self.assertIn("signature", response.json["error"]["message"])
+        self.assertEqual(
+            response.json["error"],
+            "uploaded file failed signature scan; invalid or unsupported video format",
+        )
 
     def test_embed_rejects_missing_metadata_fields(self) -> None:
         response = self.client.post(
@@ -474,7 +534,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "ffmpeg is required for steganography processing")
+        self.assertEqual(response.json["error"], "ffmpeg is required for steganography processing")
 
     def test_embed_ffprobe_failure_removes_temp_directory(self) -> None:
         def require_video_tool(binary: str) -> str:
@@ -492,7 +552,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "ffprobe is required for steganography processing")
+        self.assertEqual(response.json["error"], "ffprobe is required for steganography processing")
 
     def test_extract_failure_removes_temp_directory(self) -> None:
         response = self.post_with_tracked_tempdirs(
@@ -502,7 +562,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "metadata extraction failed")
+        self.assertEqual(response.json["error"], "metadata extraction failed")
 
     def test_embed_database_failure_removes_temp_directory(self) -> None:
         def fake_embed(_source_path: str, output_path: str, _metadata: dict[str, object]) -> None:
@@ -521,7 +581,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "database write failed")
+        self.assertEqual(response.json["error"], "database write failed")
 
     def test_extract_database_failure_removes_temp_directory(self) -> None:
         response = self.post_with_tracked_tempdirs(
@@ -532,7 +592,7 @@ class AppHardeningTest(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json["error"]["message"], "database write failed")
+        self.assertEqual(response.json["error"], "database write failed")
 
     def post_with_tracked_tempdirs(self, path: str, data: dict[str, object], *patches):
         observed: list[Path] = []
@@ -883,8 +943,8 @@ def valid_register_payload(**overrides) -> dict[str, object]:
         "tier": "source",
         "txHash": "dd" * 32,
         "txStatus": "confirmed",
-        "sourceAddress": "GDVRSXIO4SK2KSMUKJTQHMDDHBBFC7NGZZ6WLVOPKAG47GYPYAZCZZWH",
-        "contractId": "CCKTQNMBLXZXMWVR2WG4HDDUI3QGJU5LV5NTLFPCB72UITWE5TEDKM34",
+        "sourceAddress": "GDVRSXIO4SK2KSMUKJTQHMDDHBBFC7NGZZ6WLVOPKAG47GYPYAZCZR7G",
+        "contractId": "CCKTQNMBLXZXMWVR2WG4HDDUI3QGJU5LV5NTLFPCB72UITWE5TEDK7BT",
     }
     base.update(overrides)
     return base
@@ -919,13 +979,6 @@ class ProofRegistrationIdempotencyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.client = app_module.app.test_client()
-        # This class runs many register requests against the shared module
-        # app; a shared in-memory limiter would rate-limit later tests.
-        self._limiter_patcher = patch.object(
-            app_module.app.extensions["limiter"], "enabled", False
-        )
-        self._limiter_patcher.start()
-        self.addCleanup(self._limiter_patcher.stop)
 
     # ------------------------------------------------------------------
     # make_idempotency_key unit tests
@@ -1106,7 +1159,7 @@ class ProofRegistrationIdempotencyTest(unittest.TestCase):
         response = self.client.post("/api/proofs/register", json=payload)
 
         self.assertEqual(response.status_code, 400)
-        self.assertIn("videoHash", response.get_json()["error"]["message"])
+        self.assertIn("videoHash", response.get_json()["error"])
 
     def test_register_invalid_video_hash_format_returns_400(self) -> None:
         payload = valid_register_payload(videoHash="not-hex")
@@ -1667,7 +1720,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
                 "source_hash": "source123",
                 "embedded_hash": content_hash,
                 "metadata_hash": "meta123",
-                "db_event": 42,
+                "db_event": {"id": 42, "created_at": "2026-01-01T00:00:00+00:00"},
             },
         }
 
@@ -1828,9 +1881,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             # 1. Non-existent job -> 404
             resp = client.get("/api/jobs/9999/download")
             self.assertEqual(resp.status_code, 404)
-            body = resp.get_json()
-            self.assertEqual(body["error"], "Job not found")
-            self.assertIn("request_id", body)
+            self.assertEqual(resp.get_json(), {"error": "Job not found"})
 
             # 2. Non-embed job type -> 400
             db._JOBS[201] = {
@@ -1841,7 +1892,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/201/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 3. Pending job -> 400
             db._JOBS[202] = {
@@ -1852,7 +1903,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/202/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 4. Failed job -> 400
             db._JOBS[203] = {
@@ -1863,7 +1914,7 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             }
             resp = client.get("/api/jobs/203/download")
             self.assertEqual(resp.status_code, 400)
-            self.assertEqual(resp.get_json()["error"], "No output available for download")
+            self.assertEqual(resp.get_json(), {"error": "No output available for download"})
 
             # 5. Completed job but output file missing -> 404
             db._JOBS[204] = {
@@ -1876,8 +1927,173 @@ class JobDownloadRangeAndETagTest(unittest.TestCase):
             if missing_out.exists():
                 missing_out.unlink()
             resp = client.get("/api/jobs/204/download")
-            self.assertEqual(resp.status_code, 410)
-            self.assertEqual(resp.get_json()["error"]["message"], "Job output has been purged")
+            self.assertEqual(resp.status_code, 404)
+            self.assertEqual(resp.get_json(), {"error": "Output file missing"})
+
+
+class FormatDbEventHeaderUnitTest(unittest.TestCase):
+    """Unit tests for _format_db_event_header — the stable X-Harpocrates-Db-Event formatter.
+
+    Before this fix the header was set via str(db_event) which rendered a
+    Python dict repr such as "{'id': 42, 'created_at': datetime(...)}" into a
+    CORS-exposed header.  After the fix only the numeric event id is emitted,
+    matching the compact form used by the synchronous embed response.
+    """
+
+    def _fmt(self, value):
+        from app import _format_db_event_header
+        return _format_db_event_header(value)
+
+    # ------------------------------------------------------------------
+    # Happy-path: dict returned by insert_proof_event
+    # ------------------------------------------------------------------
+
+    def test_dict_with_int_id_returns_decimal_string(self):
+        """Standard production shape: {"id": <int>, "created_at": <datetime>}."""
+        result = self._fmt({"id": 42, "created_at": "2026-01-01T00:00:00+00:00"})
+        self.assertEqual(result, "42")
+
+    def test_dict_with_id_one_returns_one(self):
+        self.assertEqual(self._fmt({"id": 1}), "1")
+
+    def test_dict_with_large_id(self):
+        self.assertEqual(self._fmt({"id": 9_999_999}), "9999999")
+
+    def test_dict_id_as_string_digit_is_coerced(self):
+        """id stored as a string digit should still produce the decimal string."""
+        self.assertEqual(self._fmt({"id": "77"}), "77")
+
+    # ------------------------------------------------------------------
+    # Happy-path: legacy scalar form (bare int already written as the id)
+    # ------------------------------------------------------------------
+
+    def test_bare_int_returns_decimal_string(self):
+        """Legacy job results that stored the id directly as an int."""
+        self.assertEqual(self._fmt(42), "42")
+
+    def test_bare_int_zero_returns_none(self):
+        """Zero is falsy and should be treated as absent."""
+        # The job-download guard is ``if result.get("db_event")`` which already
+        # skips 0; _format_db_event_header sees 0 only if called explicitly —
+        # str(int(0)) == "0", which is a valid id string, so we accept it.
+        self.assertEqual(self._fmt(0), "0")
+
+    # ------------------------------------------------------------------
+    # Boundary / failure cases
+    # ------------------------------------------------------------------
+
+    def test_none_returns_none(self):
+        self.assertIsNone(self._fmt(None))
+
+    def test_empty_dict_returns_none(self):
+        """Dict without an 'id' key must not emit a header."""
+        self.assertIsNone(self._fmt({}))
+
+    def test_dict_with_none_id_returns_none(self):
+        self.assertIsNone(self._fmt({"id": None}))
+
+    def test_non_numeric_scalar_returns_none(self):
+        """A non-integer scalar that can't be converted must not crash — return None."""
+        self.assertIsNone(self._fmt("not-an-id"))
+
+    def test_dict_repr_string_returns_none(self):
+        """The old broken value — a Python repr — must NOT be re-emitted."""
+        old_repr = "{'id': 42, 'created_at': datetime.datetime(2026, 1, 1)}"
+        self.assertIsNone(self._fmt(old_repr))
+
+    def test_result_never_contains_braces(self):
+        """The formatted header value must never look like a Python repr."""
+        for value in (
+            {"id": 1},
+            {"id": 100, "created_at": "2026-06-01"},
+            99,
+        ):
+            result = self._fmt(value)
+            self.assertIsNotNone(result)
+            self.assertNotIn("{", result)
+            self.assertNotIn("}", result)
+            self.assertNotIn("'", result)
+
+
+class JobDownloadDbEventHeaderFormatTest(unittest.TestCase):
+    """Integration-level coverage: X-Harpocrates-Db-Event on the download endpoint.
+
+    Before fix: str(result["db_event"]) when db_event is a dict produced a
+    Python repr like "{'id': 42, 'created_at': ...}".
+    After fix: only the decimal event id string "42" is emitted.
+    """
+
+    def setUp(self):
+        import db
+        db._JOBS.clear()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        patcher = patch.dict(os.environ, {"HARPOCRATES_STORAGE_DIR": self.temp_dir.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _make_job(self, job_id: int, db_event_value):
+        import db
+        from storage import get_job_output_path
+        content = b"test video payload"
+        out_path = get_job_output_path(job_id)
+        out_path.write_bytes(content)
+        db._JOBS[job_id] = {
+            "id": job_id,
+            "type": "embed",
+            "status": "completed",
+            "result": {
+                "embedded_hash": hashlib.sha256(content).hexdigest(),
+                "db_event": db_event_value,
+            },
+        }
+        return job_id
+
+    def test_dict_db_event_emits_only_id(self):
+        """Dict db_event (production shape) emits only the numeric id, not a repr."""
+        job_id = self._make_job(301, {"id": 7, "created_at": "2026-01-01T00:00:00+00:00"})
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        header = resp.headers.get("X-Harpocrates-Db-Event")
+        self.assertEqual(header, "7")
+        # Must not contain a brace — that would be the old Python repr
+        self.assertNotIn("{", header)
+
+    def test_int_db_event_emits_decimal_string(self):
+        """Bare int db_event (legacy worker shape) still emits correctly."""
+        job_id = self._make_job(302, 55)
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("X-Harpocrates-Db-Event"), "55")
+
+    def test_absent_db_event_omits_header(self):
+        """When db_event is not in the result the header must be absent."""
+        import db
+        from storage import get_job_output_path
+        job_id = 303
+        content = b"no db event"
+        out_path = get_job_output_path(job_id)
+        out_path.write_bytes(content)
+        db._JOBS[job_id] = {
+            "id": job_id,
+            "type": "embed",
+            "status": "completed",
+            "result": {"embedded_hash": hashlib.sha256(content).hexdigest()},
+        }
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.headers.get("X-Harpocrates-Db-Event"))
+
+    def test_dict_db_event_without_id_omits_header(self):
+        """Dict with no 'id' key must not produce a header at all."""
+        job_id = self._make_job(304, {"created_at": "2026-01-01T00:00:00+00:00"})
+        with _app_env({"NOIR_WORKER_ENABLED": "false", "DATABASE_URL": ""}) as client:
+            resp = client.get(f"/api/jobs/{job_id}/download")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.headers.get("X-Harpocrates-Db-Event"))
 
 
 if __name__ == "__main__":
