@@ -632,7 +632,7 @@ class TestStdinProverSecrets:
                 fields = " ".join(f"Field({i + 1})" for i in range(16))
                 return subprocess.CompletedProcess(cmd, 0, stdout=fields + "\n", stderr="")
             if cmd[:2] == ["bb", "prove"]:
-                target = tmp_path / "zk" / "noir" / circuit / "target"
+                target = Path(kwargs["cwd"]) / "target"
                 target.mkdir(parents=True, exist_ok=True)
                 (target / "proof").write_bytes(b"\xde\xad\xbe\xef")
                 (target / "public_inputs").write_bytes(b"\xca\xfe")
