@@ -252,3 +252,19 @@ exhausts the schedule is marked `dead_letter` and is not selected again. The
 last HTTP response code is recorded when one was received; transport failures
 may leave it empty. Every retry reuses the same payload but gets a new
 timestamp and signature.
+
+Dead-lettered deliveries are not retried automatically. Operators can inspect
+and requeue them with the maintenance CLI:
+
+```bash
+python manage.py webhook-dead-letter                       # list (no payloads/URLs)
+python manage.py webhook-dead-letter --requeue 42 43       # move back to pending
+python manage.py webhook-dead-letter --requeue 42 43 --dry-run
+```
+
+Requeuing resets `retry_count` to `0` and `next_retry_at` to now, clears any
+lease, and restores the full six-attempt schedule. Ids that are no longer in
+`dead_letter` are reported as skipped rather than requeued. Listing exposes
+only delivery/subscription/event ids, `attempts` (`retry_count + 1`), the last
+response code, and timestamps; payloads, subscription secrets and URLs are
+never printed.

@@ -9,6 +9,8 @@ import pytest
 
 from fetch_external import FetchResult
 from webhook import (
+    DEAD_LETTER_LIST_MAX_LIMIT,
+    DEAD_LETTER_REQUEUE_MAX_BATCH,
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
     RETRY_JITTER_FRACTION,
@@ -16,7 +18,9 @@ from webhook import (
     compute_retry_delay,
     dispatch_webhook,
     lease_deliveries,
+    list_dead_lettered_deliveries,
     queue_webhook_deliveries,
+    requeue_dead_lettered_deliveries,
     sign_payload,
     update_delivery_status,
     validate_event_types,
@@ -502,3 +506,124 @@ def test_update_delivery_status_uses_jittered_delay_and_preserves_dead_letter():
     assert status == "dead_letter"
     assert new_retry_count == MAX_RETRIES
     assert next_retry_at == now
+
+
+# --- dead-letter inspection and requeue ------------------------------------
+
+
+def _db_connection(rows):
+    cursor = mock.MagicMock()
+    cursor.fetchall.return_value = rows
+
+    cursor_context = mock.MagicMock()
+    cursor_context.__enter__.return_value = cursor
+
+    connection = mock.MagicMock()
+    connection.cursor.return_value = cursor_context
+
+    connection_context = mock.MagicMock()
+    connection_context.__enter__.return_value = connection
+
+    return connection, cursor, connection_context
+
+
+def test_list_dead_lettered_deliveries_projects_only_safe_fields():
+    rows = [
+        {
+            "id": 7,
+            "subscription_id": 2,
+            "event_id": 9,
+            "retry_count": MAX_RETRIES,
+            "last_response_code": 503,
+            "created_at": None,
+            "updated_at": None,
+        }
+    ]
+    _connection, cursor, context = _db_connection(rows)
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = list_dead_lettered_deliveries(limit=10)
+
+    assert result == [
+        {
+            "delivery_id": 7,
+            "subscription_id": 2,
+            "event_id": 9,
+            "attempts": MAX_RETRIES + 1,
+            "last_status_code": 503,
+            "created_at": None,
+            "updated_at": None,
+        }
+    ]
+    sql = cursor.execute.call_args.args[0].lower()
+    for forbidden in ("url", "secret", "payload", "metadata"):
+        assert forbidden not in sql
+    assert cursor.execute.call_args.args[1] == ("dead_letter", 10)
+
+
+def test_list_dead_lettered_deliveries_clamps_limit():
+    _connection, cursor, context = _db_connection([])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        assert list_dead_lettered_deliveries(limit=DEAD_LETTER_LIST_MAX_LIMIT + 500) == []
+
+    assert cursor.execute.call_args.args[1] == ("dead_letter", DEAD_LETTER_LIST_MAX_LIMIT)
+
+
+def test_requeue_dead_lettered_moves_only_matching_rows():
+    _connection, cursor, context = _db_connection([{"id": 7}])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = requeue_dead_lettered_deliveries([8, 7])
+
+    assert result == {
+        "requested": [7, 8],
+        "requeued": [7],
+        "skipped": [8],
+        "dry_run": False,
+    }
+    sql = cursor.execute.call_args.args[0].lower()
+    assert "update webhook_deliveries" in sql
+    assert "retry_count = 0" in sql
+    assert "lease_token = null" in sql
+    assert cursor.execute.call_args.args[1] == ("dead_letter", [7, 8])
+    context.__enter__.return_value.commit.assert_called_once()
+
+
+def test_requeue_dead_lettered_dry_run_does_not_write():
+    _connection, cursor, context = _db_connection([{"id": 7}])
+
+    with mock.patch("webhook.database_url", return_value="postgresql://test"), \
+            mock.patch("webhook.get_connection", return_value=context):
+        result = requeue_dead_lettered_deliveries([7, 9], dry_run=True)
+
+    assert result == {
+        "requested": [7, 9],
+        "requeued": [7],
+        "skipped": [9],
+        "dry_run": True,
+    }
+    sql = cursor.execute.call_args.args[0].lower().strip()
+    assert sql.startswith("select")
+    assert "update" not in sql
+    context.__enter__.return_value.commit.assert_not_called()
+
+
+def test_requeue_dead_lettered_rejects_oversized_batch():
+    with mock.patch("webhook.database_url", return_value="postgresql://test"):
+        with pytest.raises(ValueError):
+            requeue_dead_lettered_deliveries(
+                list(range(1, DEAD_LETTER_REQUEUE_MAX_BATCH + 2))
+            )
+
+
+def test_requeue_dead_lettered_empty_ids_is_noop():
+    assert requeue_dead_lettered_deliveries([]) == {
+        "requested": [],
+        "requeued": [],
+        "skipped": [],
+        "dry_run": False,
+    }

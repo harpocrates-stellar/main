@@ -377,8 +377,23 @@ python manage.py retention --run            # purge expired proof events and upl
 python manage.py retention --run --batch-size 500 --session-limit 1000
 python manage.py reconcile --limit 25       # reconcile pending registration txs (max 50)
 python manage.py projection-reconcile --start-ledger 1000 --end-ledger 1100 --contract-id C... --limit 1000
+python manage.py webhook-dead-letter        # list dead-lettered webhook deliveries
+python manage.py webhook-dead-letter --limit 500
+python manage.py webhook-dead-letter --requeue 42 43 --dry-run
+python manage.py webhook-dead-letter --requeue 42 43
 python manage.py --json drift               # machine-readable JSON output
 ```
+
+`webhook-dead-letter` lists deliveries whose retries are exhausted and can
+move selected ids back to `pending`. Listing reports `delivery_id`,
+`subscription_id`, `event_id`, `attempts` (`retry_count + 1`, matching the
+`X-Harpocrates-Attempt` header), `last_status_code` and timestamps. Requeuing
+resets `retry_count` and `next_retry_at` and clears any stale lease so the
+dispatcher retries with the full schedule; ids that are no longer
+`dead_letter` are reported under `skipped`. `--dry-run` reports what would be
+requeued without writing. Neither mode ever reads or prints payloads,
+subscription secrets or URLs. The list is capped at 1,000 rows (`--limit`,
+default 100) and a single requeue accepts at most 500 ids.
 
 `projection-reconcile` is read-only. It compares recognized lifecycle events
 in the inclusive ledger range with `proof_events` rows keyed by

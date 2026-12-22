@@ -41,6 +41,13 @@ MAX_RETRIES = 5
 RETRY_BACKOFF_SECONDS = [10, 60, 300, 3600, 86400]  # 10s, 1m, 5m, 1h, 1d
 RETRY_JITTER_FRACTION: float = 0.2
 
+# Dead-letter inspection/requeue bounds used by the manage.py CLI. The list
+# endpoint never selects payloads, subscription secrets or URLs.
+DEAD_LETTER_STATUS = "dead_letter"
+DEAD_LETTER_LIST_DEFAULT_LIMIT = 100
+DEAD_LETTER_LIST_MAX_LIMIT = 1000
+DEAD_LETTER_REQUEUE_MAX_BATCH = 500
+
 
 def compute_retry_delay(
     retry_count: int,
@@ -316,6 +323,121 @@ def update_delivery_status(
             delivery_id,
         )
     return updated
+
+
+def _isoformat(value: Any) -> Optional[str]:
+    return value.isoformat() if value is not None else None
+
+
+def _dead_letter_summary(row: dict) -> dict:
+    """Project a delivery row onto fields safe to print.
+
+    ``attempts`` is ``retry_count + 1``: the initial attempt plus each retry,
+    matching the ``X-Harpocrates-Attempt`` header. Only ids, attempt counts and
+    the last response code are exposed; payloads, subscription secrets and URLs
+    are never selected by the query.
+    """
+    return {
+        "delivery_id": row["id"],
+        "subscription_id": row["subscription_id"],
+        "event_id": row["event_id"],
+        "attempts": int(row["retry_count"]) + 1,
+        "last_status_code": row["last_response_code"],
+        "created_at": _isoformat(row.get("created_at")),
+        "updated_at": _isoformat(row.get("updated_at")),
+    }
+
+
+def list_dead_lettered_deliveries(
+    limit: int = DEAD_LETTER_LIST_DEFAULT_LIMIT,
+) -> List[dict]:
+    """Return dead-lettered deliveries with non-sensitive diagnostics only.
+
+    Ordered oldest first so operators requeue the longest-stuck deliveries
+    first. Returns ``[]`` when no database is configured.
+    """
+    if not database_url():
+        return []
+
+    bounded = max(1, min(int(limit), DEAD_LETTER_LIST_MAX_LIMIT))
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, subscription_id, event_id, retry_count,
+                       last_response_code, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE status = %s
+                ORDER BY updated_at ASC, id ASC
+                LIMIT %s
+                """,
+                (DEAD_LETTER_STATUS, bounded),
+            )
+            rows = cur.fetchall()
+    return [_dead_letter_summary(row) for row in rows]
+
+
+def requeue_dead_lettered_deliveries(
+    delivery_ids: List[int],
+    *,
+    dry_run: bool = False,
+) -> dict:
+    """Requeue the selected dead-lettered deliveries.
+
+    Only rows still in ``dead_letter`` are changed; unknown or already-requeued
+    ids are reported under ``skipped``. Requeuing resets the retry counter and
+    clears any stale lease so the dispatcher can attempt the delivery with the
+    full retry schedule. Payloads, secrets and URLs are never read or printed.
+
+    Returns a summary dict with ``requested``, ``requeued``, ``skipped`` and
+    ``dry_run``. With ``dry_run`` nothing is written and ``requeued`` lists the
+    ids that *would* be requeued.
+    """
+    requested = sorted({int(delivery_id) for delivery_id in delivery_ids})
+    summary = {
+        "requested": requested,
+        "requeued": [],
+        "skipped": [],
+        "dry_run": dry_run,
+    }
+    if not requested or not database_url():
+        summary["skipped"] = requested
+        return summary
+    if len(requested) > DEAD_LETTER_REQUEUE_MAX_BATCH:
+        raise ValueError(
+            f"at most {DEAD_LETTER_REQUEUE_MAX_BATCH} deliveries can be requeued at once"
+        )
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if dry_run:
+                cur.execute(
+                    """
+                    SELECT id FROM webhook_deliveries
+                    WHERE status = %s AND id = ANY(%s)
+                    ORDER BY id
+                    """,
+                    (DEAD_LETTER_STATUS, requested),
+                )
+                eligible = [int(row["id"]) for row in cur.fetchall()]
+            else:
+                cur.execute(
+                    """
+                    UPDATE webhook_deliveries
+                    SET status = 'pending', retry_count = 0, next_retry_at = now(),
+                        lease_expires_at = NULL, lease_token = NULL, updated_at = now()
+                    WHERE status = %s AND id = ANY(%s)
+                    RETURNING id
+                    """,
+                    (DEAD_LETTER_STATUS, requested),
+                )
+                eligible = sorted(int(row["id"]) for row in cur.fetchall())
+                conn.commit()
+
+    eligible_set = set(eligible)
+    summary["requeued"] = eligible
+    summary["skipped"] = [i for i in requested if i not in eligible_set]
+    return summary
 
 
 def sign_payload(payload_bytes: bytes, secret: str, timestamp: int) -> str:
