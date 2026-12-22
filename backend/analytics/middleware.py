@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import time
 from typing import Any, Callable, Iterable, Optional, Set
 
@@ -31,6 +32,25 @@ _DEFAULT_EXCLUDED_PATHS: Set[str] = {
     "/readiness",
     "/metrics",
 }
+
+
+# Fallback request ids keep the ``req-v1:<16 lowercase hex>`` shape that
+# downstream analytics already sees; only the source of the 16 hex changed.
+_FALLBACK_REQUEST_ID_PREFIX = "req-v1:"
+_FALLBACK_REQUEST_ID_BYTES = 8  # 16 hex characters
+
+
+def _fallback_request_id() -> str:
+    """Return a fresh ``req-v1:`` id when the client sent no ``X-Request-ID``.
+
+    The 64 bits come from :func:`secrets.token_hex` (the OS CSPRNG). They
+    are never derived from the WSGI environ, so cookies, ``Authorization``
+    and other request headers cannot leak into, or be inferred from, the
+    id or its ``request_id_tag``. This middleware runs at the WSGI layer,
+    outside Flask, so the ``g.request_id`` that the trace hooks in
+    ``app.py`` assign does not exist yet and cannot be reused here.
+    """
+    return _FALLBACK_REQUEST_ID_PREFIX + secrets.token_hex(_FALLBACK_REQUEST_ID_BYTES)
 
 
 class AnalyticsMiddleware:
@@ -72,8 +92,7 @@ class AnalyticsMiddleware:
     def build_context_from_environ(self, environ: dict) -> RequestContext:
         rid = environ.get("HTTP_X_REQUEST_ID")
         if not rid:
-            random_hex = hashlib.sha256((str(time.time_ns()) + str(environ)).encode("utf-8")).hexdigest()[:16]
-            rid = "req-v1:" + random_hex
+            rid = _fallback_request_id()
         request_id_tag = self._versioned_tag(rid)
 
         raw_account = environ.get("HTTP_X_USER_TAG")

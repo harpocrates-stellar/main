@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -14,7 +16,13 @@ import pytest
 
 from analytics.analytics_engine import RequestContext
 from analytics.metrics_collector import AnalyticsOperationalMetrics, MetricDomain
-from analytics.middleware import AnalyticsMiddleware, _DEFAULT_EXCLUDED_PATHS
+import analytics.middleware as middleware_module
+from analytics.middleware import AnalyticsMiddleware, _DEFAULT_EXCLUDED_PATHS, _fallback_request_id
+
+try:
+    from analytics.redaction import versioned_domain_tag as _versioned_domain_tag
+except Exception:  # pragma: no cover - mirrors the middleware's own fallback
+    _versioned_domain_tag = None
 
 
 # ---------------------------------------------------------------------------
@@ -433,3 +441,111 @@ class TestContextPrivacy:
         assert ctx.account_id_tag is None
         assert ctx.session_id_tag is None
         assert ctx.method == "GET"
+
+
+# ---------------------------------------------------------------------------
+# Fallback request id (#1698): CSPRNG, never derived from the WSGI environ
+# ---------------------------------------------------------------------------
+
+_FALLBACK_ID_RE = re.compile(r"^req-v1:[0-9a-f]{16}$")
+_COOKIE = "session=SYNTHETIC-COOKIE-7f3a9c"
+_AUTH = "Bearer SYNTHETIC-TOKEN-b41e02"
+
+
+def _expected_tag(value: str) -> str:
+    if _versioned_domain_tag is not None:
+        return _versioned_domain_tag(value)
+    return "v1:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+class TestFallbackRequestId:
+    def test_fallback_id_keeps_the_req_v1_16_hex_format(self) -> None:
+        for _ in range(50):
+            assert _FALLBACK_ID_RE.match(_fallback_request_id())
+
+    def test_fallback_ids_are_unique(self) -> None:
+        ids = {_fallback_request_id() for _ in range(2000)}
+        assert len(ids) == 2000
+
+    def test_fallback_id_comes_from_secrets_token_hex(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: List[int] = []
+
+        def fake_token_hex(nbytes: int) -> str:
+            calls.append(nbytes)
+            return "0123456789abcdef"
+
+        monkeypatch.setattr(middleware_module.secrets, "token_hex", fake_token_hex)
+        mw = _RecordingMiddleware(app=None, engine=_FakeEngine())
+
+        ctx = mw.build_context_from_environ({"PATH_INFO": "/api/ping"})
+
+        assert calls == [8]
+        # The versioned tag format downstream analytics consumes is unchanged.
+        assert ctx.request_id_tag == _expected_tag("req-v1:0123456789abcdef")
+        assert re.match(r"^v1:[0-9a-f]{16}$", ctx.request_id_tag)
+
+    def test_environ_contents_do_not_change_the_fallback_tag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # With the CSPRNG pinned, the tag must be identical whatever cookies or
+        # authorization the request carried: the environ is not id material.
+        monkeypatch.setattr(middleware_module.secrets, "token_hex", lambda n: "a" * (2 * n))
+        mw = _RecordingMiddleware(app=None, engine=_FakeEngine())
+
+        plain = mw.build_context_from_environ({"PATH_INFO": "/api/v1/verify"})
+        with_secrets = mw.build_context_from_environ(
+            {
+                "PATH_INFO": "/api/v1/verify",
+                "HTTP_COOKIE": _COOKIE,
+                "HTTP_AUTHORIZATION": _AUTH,
+            }
+        )
+
+        assert plain.request_id_tag == with_secrets.request_id_tag
+
+    def test_cookies_and_authorization_never_reach_the_hash_input(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        hashed: List[bytes] = []
+        real_sha256 = hashlib.sha256
+
+        def spy_sha256(data: bytes = b"", *args: Any, **kwargs: Any) -> Any:
+            hashed.append(bytes(data))
+            return real_sha256(data, *args, **kwargs)
+
+        monkeypatch.setattr(middleware_module.hashlib, "sha256", spy_sha256)
+        mw = _RecordingMiddleware(app=None, engine=_FakeEngine())
+
+        ctx = mw.build_context_from_environ(
+            {
+                "PATH_INFO": "/api/v1/verify",
+                "HTTP_COOKIE": _COOKIE,
+                "HTTP_AUTHORIZATION": _AUTH,
+            }
+        )
+
+        assert ctx.request_id_tag
+        blob = b" ".join(hashed)
+        assert b"SYNTHETIC-COOKIE" not in blob
+        assert b"SYNTHETIC-TOKEN" not in blob
+
+    @pytest.mark.parametrize("header", [None, ""])
+    def test_missing_or_empty_header_uses_the_fallback(
+        self, monkeypatch: pytest.MonkeyPatch, header: Optional[str]
+    ) -> None:
+        monkeypatch.setattr(middleware_module.secrets, "token_hex", lambda n: "f" * (2 * n))
+        mw = _RecordingMiddleware(app=None, engine=_FakeEngine())
+        environ: Dict[str, Any] = {"PATH_INFO": "/api/ping"}
+        if header is not None:
+            environ["HTTP_X_REQUEST_ID"] = header
+
+        ctx = mw.build_context_from_environ(environ)
+
+        assert ctx.request_id_tag == _expected_tag("req-v1:" + "f" * 16)
+
+    def test_supplied_request_id_is_tagged_and_skips_the_csprng(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def boom(nbytes: int) -> str:
+            raise AssertionError("fallback must not run when X-Request-ID is supplied")
+
+        monkeypatch.setattr(middleware_module.secrets, "token_hex", boom)
+        mw = _RecordingMiddleware(app=None, engine=_FakeEngine())
+
+        ctx = mw.build_context_from_environ({"PATH_INFO": "/api/ping", "HTTP_X_REQUEST_ID": "client-req-42"})
+
+        assert ctx.request_id_tag == _expected_tag("client-req-42")
