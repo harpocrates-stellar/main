@@ -1,4 +1,4 @@
-import { Account, BASE_FEE, Contract, Networks, StrKey, TransactionBuilder, rpc, scValToNative, nativeToScVal } from '@stellar/stellar-sdk'
+import { Account, Address, BASE_FEE, Contract, Networks, StrKey, TransactionBuilder, rpc, scValToNative, nativeToScVal, xdr } from '@stellar/stellar-sdk'
 import { asHex32, bytesToHex, hexToBytes } from './hashing.js'
 
 /**
@@ -328,7 +328,7 @@ async function simulateRead(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
 
   const contract = new Contract(contractId)
-  const operation = (contract as any).call(method, ...args)
+  const operation = contract.call(method, ...(args as xdr.ScVal[]))
 
   if (!source) {
     throw new Error(
@@ -414,18 +414,78 @@ export type TransactionVerification = {
   txHash: string
   ledger?: number
   createdAt?: number
-  contractMatch?: boolean
+  contractMatch?: boolean | 'no_invocation'
 }
 
 /**
- * Check whether an envelope references the decoded contract address bytes.
- * This is a conservative preflight, not a substitute for matching chain data.
+ * Extract the operations from a Stellar transaction envelope.
+ *
+ * Fee-bump envelopes contain an inner transaction. Legacy v0 and regular
+ * v1 envelopes contain their operations directly.
  */
-export function checkContractMatch(envelopeBytes: Uint8Array, contractId: string): boolean {
-  if (!StrKey.isValidContract(contractId)) return false
-  const hex = bytesToHex(StrKey.decodeContract(contractId))
-  const bytesHex = Array.from(envelopeBytes, (b) => Number(b).toString(16).padStart(2, '0')).join('')
-  return bytesHex.includes(hex)
+function getEnvelopeOperations(envelope: xdr.TransactionEnvelope): xdr.Operation[] {
+  switch (envelope.type) {
+    case 'envelopeTypeTxV0':
+      return envelope.v0.tx.operations
+    case 'envelopeTypeTx':
+      return envelope.v1.tx.operations
+    case 'envelopeTypeTxFeeBump':
+      return envelope.feeBump.tx.innerTx.v1.tx.operations
+    default:
+      return []
+  }
+}
+
+/**
+ * Return the invoked contract (as a `C...` strkey) for an INVOKE_HOST_FUNCTION
+ * operation that calls an existing contract, or `null` for anything else.
+ */
+function getInvokedContractId(operation: xdr.Operation): string | null {
+  const body = operation.body
+  if (body.type !== 'invokeHostFunction') return null
+
+  const hostFunction = body.invokeHostFunctionOp.hostFunction
+  if (hostFunction.type !== 'hostFunctionTypeInvokeContract') return null
+
+  const contractAddress = hostFunction.invokeContract.contractAddress
+  if (contractAddress.type !== 'scAddressTypeContract') return null
+
+  return Address.fromScAddress(contractAddress).toString()
+}
+
+/**
+ * Check whether a transaction envelope invokes the expected Stellar contract.
+ *
+ * Returns:
+ * - `true` when at least one contract invocation matches the expected ID.
+ * - `false` when contract invocations exist but none match, or input is invalid.
+ * - `'no_invocation'` when the envelope contains no contract invocation.
+ *
+ * This decodes the envelope XDR rather than searching its bytes, which could
+ * otherwise match a contract ID appearing in unrelated arguments.
+ */
+export function checkContractMatch(
+  envelopeBytes: Uint8Array,
+  contractId: string,
+): boolean | 'no_invocation' {
+  if (!StrKey.isValidContract(contractId) || envelopeBytes.length === 0) {
+    return false
+  }
+
+  try {
+    const envelope = xdr.TransactionEnvelope.fromXDR(Buffer.from(envelopeBytes))
+    let foundInvocation = false
+    for (const operation of getEnvelopeOperations(envelope)) {
+      const invoked = getInvokedContractId(operation)
+      if (invoked === null) continue
+      foundInvocation = true
+      if (invoked === contractId) return true
+    }
+    return foundInvocation ? false : 'no_invocation'
+  } catch {
+    // Invalid XDR must fail closed; never accept an unparseable envelope.
+    return false
+  }
 }
 
 /**

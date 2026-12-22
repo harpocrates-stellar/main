@@ -1,9 +1,25 @@
+
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
-import { StrKey } from '@stellar/stellar-sdk'
+import {
+  Account,
+  Asset,
+  Keypair,
+  Networks,
+  Operation,
+  StrKey,
+  TransactionBuilder,
+  xdr,
+} from '@stellar/stellar-sdk'
 import { checkContractMatch, lookupByVideoHash } from '../src/stellar-lookup.js'
 
 const contractBytes = Uint8Array.from({ length: 32 }, (_, index) => index)
 const contractId = StrKey.encodeContract(contractBytes)
+
+const otherContractBytes = Uint8Array.from(
+  { length: 32 },
+  (_, index) => 255 - index,
+)
+const otherContractId = StrKey.encodeContract(otherContractBytes)
 
 const getAccountMock = vi.fn()
 
@@ -20,15 +36,84 @@ vi.mock('@stellar/stellar-sdk', async (importOriginal) => {
   }
 })
 
+function createEnvelope(operation: xdr.Operation): Uint8Array {
+  const sourceKeypair = Keypair.random()
+  const account = new Account(sourceKeypair.publicKey(), '0')
+
+  const transaction = new TransactionBuilder(account, {
+    fee: '100',
+    networkPassphrase: Networks.TESTNET,
+  })
+    .addOperation(operation)
+    .setTimeout(30)
+    .build()
+
+  return transaction.toEnvelope().toXDR()
+}
+
+function createContractInvocationEnvelope(
+  invokedContractId: string,
+  args: xdr.ScVal[] = [],
+): Uint8Array {
+  return createEnvelope(
+    Operation.invokeContractFunction({
+      contract: invokedContractId,
+      function: 'test',
+      args,
+    }),
+  )
+}
+
+function createPaymentEnvelope(): Uint8Array {
+  return createEnvelope(
+    Operation.payment({
+      destination: Keypair.random().publicKey(),
+      asset: Asset.native(),
+      amount: '1',
+    }),
+  )
+}
+
 describe('checkContractMatch', () => {
-  it('matches the decoded Stellar contract ID bytes', () => {
-    const envelope = Uint8Array.from([255, ...contractBytes, 255])
+  it('matches the actual invoked contract ID', () => {
+    const envelope = createContractInvocationEnvelope(contractId)
+
     expect(checkContractMatch(envelope, contractId)).toBe(true)
   })
 
-  it('rejects a different contract, malformed ID and empty envelope', () => {
-    expect(checkContractMatch(new Uint8Array(32), contractId)).toBe(false)
-    expect(checkContractMatch(contractBytes, '0x' + contractId)).toBe(false)
+  it('rejects an invocation of a different contract', () => {
+    const envelope = createContractInvocationEnvelope(otherContractId)
+
+    expect(checkContractMatch(envelope, contractId)).toBe(false)
+  })
+
+  it('does not mistake contract ID bytes in arguments for the invoked contract', () => {
+    const misleadingArgument = xdr.ScVal.scvBytes(Buffer.from(contractBytes))
+    const envelope = createContractInvocationEnvelope(
+      otherContractId,
+      [misleadingArgument],
+    )
+
+    expect(checkContractMatch(envelope, contractId)).toBe(false)
+  })
+
+  it('returns no_invocation when the envelope has no contract invocation', () => {
+    const envelope = createPaymentEnvelope()
+
+    expect(checkContractMatch(envelope, contractId)).toBe('no_invocation')
+  })
+
+  it('rejects malformed XDR', () => {
+    expect(checkContractMatch(new Uint8Array([1, 2, 3, 4]), contractId)).toBe(false)
+  })
+
+  it('rejects an invalid contract ID', () => {
+    const envelope = createContractInvocationEnvelope(contractId)
+
+    expect(checkContractMatch(envelope, `0x${contractId}`)).toBe(false)
+  })
+
+  it('rejects an empty envelope', () => {
     expect(checkContractMatch(new Uint8Array(), contractId)).toBe(false)
   })
 })
@@ -67,6 +152,7 @@ describe('env defaults', () => {
     } else {
       process.env.HARPOCRATES_RPC_URL = originalRpcUrl
     }
+
     if (originalContractId === undefined) {
       delete process.env.HARPOCRATES_CONTRACT_ID
     } else {
@@ -74,22 +160,27 @@ describe('env defaults', () => {
     }
   })
 
-  it('uses env contract ID when no flag is provided', () => {
-    const envelope = Uint8Array.from([255, ...contractBytes, 255])
-    expect(checkContractMatch(envelope, process.env.HARPOCRATES_CONTRACT_ID)).toBe(true)
+  it('uses the environment contract ID when no explicit ID is provided', () => {
+    const envelope = createContractInvocationEnvelope(contractId)
+
+    expect(
+      checkContractMatch(envelope, process.env.HARPOCRATES_CONTRACT_ID!),
+    ).toBe(true)
   })
 
-  it('prefers explicit contract ID over env value', () => {
-    const otherBytes = Uint8Array.from({ length: 32 }, () => 0)
-    const otherId = StrKey.encodeContract(otherBytes)
-    const envelope = Uint8Array.from([255, ...contractBytes, 255])
-    expect(checkContractMatch(envelope, otherId)).toBe(false)
+  it('rejects a different explicit contract ID', () => {
+    const envelope = createContractInvocationEnvelope(contractId)
+
+    expect(checkContractMatch(envelope, otherContractId)).toBe(false)
     expect(checkContractMatch(envelope, contractId)).toBe(true)
   })
 
-  it('rejects an invalid env contract ID', () => {
+  it('rejects an invalid environment contract ID', () => {
     process.env.HARPOCRATES_CONTRACT_ID = 'not-a-contract-id'
-    const envelope = Uint8Array.from([255, ...contractBytes, 255])
-    expect(checkContractMatch(envelope, process.env.HARPOCRATES_CONTRACT_ID)).toBe(false)
+    const envelope = createContractInvocationEnvelope(contractId)
+
+    expect(
+      checkContractMatch(envelope, process.env.HARPOCRATES_CONTRACT_ID),
+    ).toBe(false)
   })
 })

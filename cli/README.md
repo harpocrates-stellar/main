@@ -10,6 +10,13 @@ when omitted, read-only Soroban simulation uses a local placeholder account
 offline-friendly and in CI. When supplied, the explicit address is loaded from
 RPC via `getAccount` as before.
 
+Transaction verification decodes the Stellar transaction envelope XDR and
+checks the contract address of each `INVOKE_HOST_FUNCTION` operation that
+invokes a contract, instead of searching the envelope bytes (which could match
+the same bytes in unrelated arguments). A transaction that invokes a different
+contract is reported as `contract_mismatch`; one with no contract invocation is
+reported as `no_contract_invocation`. Both fail verification with exit code `5`.
+
 ```sh
 node dist/cli.js --version
 # or: node dist/cli.js version
@@ -38,7 +45,7 @@ node dist/cli.js status --proof-id <64-hex> \
   --rpc-url https://soroban-testnet.stellar.org --output json
 ```
 
-`status` simulates `get_proof_status(proof_id)` against the registry and maps the result to a stable status string (`registered`, `revoked`, `expired`, or `unknown`) and exit code (0` for `registered`, 1` for `expired`, 2` for `revoked`, 3` for `unknown`). Malformed or missing `--proof-id` values exit `2` immediately without making an RPC call.
+`status` simulates `get_proof_status(proof_id)` against the registry and maps the result to a stable status string (`registered`, `revoked`, `expired`, or `unknown`) and exit code (`0` for `registered`, `1` for `expired`, `2` for `revoked`, `3` for `unknown`). Malformed or missing `--proof-id` values exit `2` immediately without making an RPC call.
 
 To inspect network and contract compatibility between a proof bundle (manifest) and an explicit selected configuration locally (performing no signing, no chain writes, and no RPC calls):
 
@@ -48,6 +55,8 @@ node dist/cli.js check-compat --manifest proof.json \
 ```
 
 `check-compat` compares the bundle's `network` and `contractId` metadata against the selected configuration (resolving network aliases such as `testnet`, `mainnet`/`public`, and `futurenet` to their Stellar network passphrases). It exits `0` when compatible, `4` on `network_mismatch`, `5` on `contract_mismatch` (or when both network and contract mismatch), `2` on usage errors, and `8` on invalid/unreadable manifests or malformed contract IDs.
+
+`--network` accepts the aliases `testnet`, `mainnet`/`public`, and `futurenet` (case-insensitive), or a full Stellar network passphrase with text on both sides of `;` (for example `Test SDF Network ; September 2015`). Any other value, such as a misspelled alias, exits `2` with a usage error that lists the accepted aliases.
 
 To verify a signed verification receipt offline without hitting the RPC:
 
@@ -84,7 +93,7 @@ only when `--receipt` is supplied, never a fabricated `valid`), and
 `hirpocrates.export.v1` (`unsigned: true`). It contains only public manifest
 and registry fields; it never carries media bytes, witness values, secrets,
 proof bytes, or signing keys, and the exporter never signs. Out-of-band you
-sign the result with your own C2PA signer. Missing `--manifest` or an `--output` path that resolves to the same file as an input path (including symlink aliases) exits 2 without modifying the input file; malformed, unsupported, or unreadable input exits 8. The export is
+sign the result with your own C2PA signer. Missing `--manifest` or an `--output` path that resolves to the same file as an input path (including symlink aliases) exits 2 without modifying the input file; malformed, unsupported, or unreadable input exits 8. File outputs from `manifest --output` and `c2pa --output` are written atomically: the CLI writes to a temporary sibling file and renames it into place, so an interrupted run does not leave a truncated destination. If writing or renaming fails, the temporary file is removed and the existing destination is left unchanged. The export is
 deterministic, so the same manifest and receipt always produce the same bytes
 (reproducible in CI via `devx/validate_c2pa_fixture.py`).
 
@@ -94,44 +103,22 @@ For reproducible, network-free manifest and status fixtures, run from `cli/`:
 npm test -- --run test/manifest.test.ts test/normalize.test.ts test/status.test.ts
 ```
 
-## Reproducible CLI transcript fixtures
-
-For independent implementations, the cli ships synthetic CLI transcript
-fixtures under `cli/test/fixtures/transcripts/`. Each fixture is a single
-JSON document that records the argv invocation, the stdin input, the expected
-stdout/stderr and the exit status. They are purely synthetic: they use
-fake transports and temporary state directories, never contact a production
-endpoint, and never contain private media, witnesses, seeds, credentials or
-signing keys. The schema is documented in
-`cli/test/fixtures/transcripts/README.md` and the format is stable for
-external consumers.
-
-Run the transcript fixture suite (network-free):
-
-```sh
-npm test -- --run test/transcripts.test.ts
-```
-
-The suite replays every fixture through the built CLI and asserts the
-exact stdout, stderr and exit status. A regression in any of those is a
-failure, so independent implementations can use the same fixtures as a
-conformance corpus.
-
 ### Exit codes
 
 Script authors and CI integrations can rely on the following exit codes to determine the outcome of a command.
 
 | Code | Meaning | Emitted by |
 | :--- | :--- | :--- |
-| `0` | `valid` / `registered` / identical match / success | `verify`, `status`, `verify-receipt`, `verify-lineage`, `compare-receipt` |
+| `0` | `valid` / `registered` / `compatible` / identical match / success | `verify`, `status`, `check-compat`, `verify-receipt`, `verify-lineage`, `compare-receipt` |
 | `1` | `expired` / differences detected | `verify`, `status`, `verify-lineage`, `compare-receipt` |
-| `2` | `revoked` / usage error (missing required flag) | `verify`, `status`, `verify-lineage`, `manifest`, `hash`, `c2pa`, `compare-receipt` |
+| `2` | `revoked` / usage error (missing required flag) | `verify`, `status`, `check-compat`, `verify-lineage`, `manifest`, `hash`, `c2pa`, `compare-receipt` |
 | `3` | `not_found` / `missing` / `unknown` | `verify`, `status`, `verify-lineage` |
 | `4` | `network_mismatch` | `verify`, `check-compat` |
 | `5` | `contract_mismatch` (or both network and contract mismatch) | `verify`, `check-compat` |
-| `6` | `pending` (offline verification) | `verify` |
-| `7` | `failed` transaction | `verify` |
-| `8` | `error` (malformed input, dependency failure, invalid receipt, etc.) | `verify`, `status`, `verify-receipt`, `manifest`, `hash`, `c2pa`, `verify-lineage`, `compare-receipt` |
+| `6` | `incomplete` / `pending` (offline verification, skipped required checks, or bounded lineage traversal) | `verify`, `verify-lineage`, batch verification |
+| `7` | `invalid` / `failed` (failed transaction, invalid signed receipt, disputed ancestor, or lineage cycle) | `verify`, `verify-receipt`, `verify-lineage`, batch verification |
+| `8` | `error` (malformed input, unreadable file, internal error) | `verify`, `status`, `check-compat`, `verify-receipt`, `manifest`, `hash`, `c2pa`, `verify-lineage` |
+| `9` | `unavailable` (RPC timeout, unreachable network, or verification dependency failure) | `verify`, `status`, `verify-lineage`, batch verification |
 
 An offline verification exits `6` (`incomplete` / `pending`): it checks syntax and deployment binding but **cannot** establish on-chain validity. Skipped required checks (including empty batch runs or lineage graphs truncated by depth/fan-out bounds) never exit `0`. Do not treat a nonzero exit or an offline receipt as verified evidence. `--tx-hash`, when supplied, must match the manifest. An RPC request timeout (`--timeout`) or unreachable dependency exits `9` (`unavailable`), distinct from invalid verification (`7`) and malformed input (`8`).
 
@@ -158,7 +145,18 @@ can still be sensitive in context; restrict receipt access accordingly.
 Manifest v2 adds `verifierScope` and `epoch`, matching the frontend. V1 input
 remains readable, without silently upgrading its version.
 
-Extensions marked as required
+`canonicalJson`, `canonicalHash`, `canonicalMetadataHash` and
+`serializeManifest` share one canonical JSON encoding with the backend and
+frontend: recursively sorted object keys, compact separators, ASCII-only
+escaping, lowercase top-level `sourceHash`/`proofId` hex digests, and rejection
+of non-finite numbers. The cross-workspace contract is pinned by
+`devx/fixtures/canonical-json/vectors.json`; run it from `cli/` with
+`npm test -- test/canonical-json-vectors.test.ts`.
+
+Unknown optional manifest extensions are preserved during normalization. An
+extension is carried through verbatim (round-trip compatible) under its
+original key and never alters the critical statement identity fields used for
+the manifest hash and registry binding. Extensions marked as required
 (`required: true`) with semantics this CLI does not support are rejected with
 exit code `8` (`error`) rather than silently dropped, so verification fails
 closed. Missing or supported optional extensions behave as before. Existing v1 receipt
@@ -171,17 +169,18 @@ does not verify Noir proof bytes or replace the browser verifier.
 ## Single-file bundle
 
 For air-gapped or audit use there's also a self-contained build. From `cli/`,
-run `npm ci && npm run bundle`. That writes `dist/harpocrates.mmj` (all runtime
+run `npm ci && npm run bundle`. That writes `dist/harpocrates.mjs` (all runtime
 deps, including `@stellar/stellar-sdk`, inlined, with a `#!/usr/bin/env node`
-shebang) and `dist/harpocrates.mmj.sha256` in `sha256sum` format. Copy both
+shebang) and `dist/harpocrates.mjs.sha256` in `sha256sum` format. Copy both
 files anywhere and run:
 
 ```sh
-sha256sum -c harpocrates.mmj.sha256
-node harpocrates.mmj help
+sha256sum -c harpocrates.mjs.sha256
+node harpocrates.mjs help
 ```
 
-No `node_modules` is needed. `@azec/bb.js` is still loaded lazily and is not
+No `node_modules` is needed. `@aztec/bb.js` is still loaded lazily and is not
 bundled, so local proof verification needs it installed next to the bundle.
-`npm run test:bundle` copies the bundle into an empty temp dir and runs `help` as a smoke test. CI uploads both files as the `harpocrates-cli-bundle`
+`npm run test:bundle` copies the bundle into an empty temp dir and runs `help`
+as a smoke test. CI uploads both files as the `harpocrates-cli-bundle`
 artifact. `npm run build` (tsc) output is unaffected.
