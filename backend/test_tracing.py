@@ -127,7 +127,7 @@ class TracingTests(unittest.TestCase):
 
         payload = {"credential_secret": "secret-value", "video_hash": "evidence-hash"}
         with span("request.register", tracer=self.tracer):
-            job_id = db.enqueue_job("verify_tx", payload)
+            job_id, _ = db.enqueue_job("verify_tx", payload)
 
         job = db.get_job(job_id)
         self.assertEqual(job["payload"], payload)
