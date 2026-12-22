@@ -550,6 +550,12 @@ GET /ready    database, ffmpeg/ffprobe, and local worker readiness
 GET /metrics  privacy-safe Prometheus metrics endpoint
 ```
 
+Readiness probes in `readiness.py` run single-flight per dependency (at most one
+in-flight probe thread per dependency at a time, shared across concurrent
+callers) and measure cache TTL freshness with `time.monotonic()` while keeping
+the bounded status vocabulary (`connected`, `disconnected`, `error`,
+`initializing`, plus per-dependency custom labels).
+
 ## Verifier Proof Cache
 
 `verifier_cache.py` memoizes Noir verifier results with positive and negative
