@@ -20,6 +20,7 @@ from fetch_external import (
     ResponseTooLargeError,
     safe_urlopen,
 )
+from logging_utils import sanitize_exception
 
 LOGGER = logging.getLogger("harpocrates.webhook")
 if not LOGGER.handlers:
@@ -422,6 +423,14 @@ def dispatch_webhook(
 
 
 class WebhookWorker(threading.Thread):
+    """Poll for due webhook deliveries until ``stop()`` is called.
+
+    The poll wait uses a ``threading.Event`` so ``stop()`` wakes the thread
+    immediately instead of waiting out the poll interval. Dispatcher loop
+    failures are logged with their type and a redacted message from
+    ``sanitize_exception`` so raw exception text does not reach logs.
+    """
+
     def __init__(
         self,
         poll_interval: float = 2.0,
@@ -437,11 +446,22 @@ class WebhookWorker(threading.Thread):
         self.connect_timeout = connect_timeout
         self.read_timeout = read_timeout
         self.max_response_bytes = max_response_bytes
-        self.running = True
+        self._stop_event = threading.Event()
+
+    @property
+    def running(self) -> bool:
+        return not self._stop_event.is_set()
+
+    @running.setter
+    def running(self, value: bool) -> None:
+        if value:
+            self._stop_event.clear()
+        else:
+            self._stop_event.set()
 
     def run(self):
         LOGGER.info("Starting webhook dispatcher thread")
-        while self.running:
+        while not self._stop_event.is_set():
             try:
                 deliveries = lease_deliveries(
                     limit=self.batch_size,
@@ -455,12 +475,17 @@ class WebhookWorker(threading.Thread):
                         read_timeout=self.read_timeout,
                         max_response_bytes=self.max_response_bytes,
                     )
-                
+
                 if not deliveries:
-                    time.sleep(self.poll_interval)
-            except Exception as e:
-                LOGGER.error(f"Error in webhook dispatcher: {e}")
-                time.sleep(self.poll_interval)
+                    self._stop_event.wait(self.poll_interval)
+            except Exception as exc:  # noqa: BLE001
+                safe_error = sanitize_exception(exc)
+                LOGGER.error(
+                    "Error in webhook dispatcher: %s: %s",
+                    safe_error["type"],
+                    safe_error["message"],
+                )
+                self._stop_event.wait(self.poll_interval)
 
     def stop(self):
         self.running = False

@@ -1,6 +1,9 @@
 import hashlib
 import hmac
 import json
+import logging
+import threading
+import time
 import urllib.error
 from pathlib import Path
 from unittest import mock
@@ -12,6 +15,7 @@ from webhook import (
     MAX_RETRIES,
     RETRY_BACKOFF_SECONDS,
     RETRY_JITTER_FRACTION,
+    WebhookWorker,
     compute_lease_duration,
     compute_retry_delay,
     dispatch_webhook,
@@ -502,3 +506,85 @@ def test_update_delivery_status_uses_jittered_delay_and_preserves_dead_letter():
     assert status == "dead_letter"
     assert new_retry_count == MAX_RETRIES
     assert next_retry_at == now
+
+
+def _wait_until(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_webhook_worker_stop_wakes_poll_wait_promptly():
+    lease_called = threading.Event()
+
+    def fake_lease(**_kwargs):
+        lease_called.set()
+        return []
+
+    worker = WebhookWorker(poll_interval=30)
+    with mock.patch("webhook.lease_deliveries", side_effect=fake_lease):
+        worker.start()
+        assert lease_called.wait(1)
+        # Let the worker enter the poll wait before stopping it.
+        time.sleep(0.05)
+
+        started_at = time.monotonic()
+        worker.stop()
+        worker.join(timeout=1)
+        elapsed = time.monotonic() - started_at
+
+    assert not worker.is_alive()
+    assert elapsed < 0.5
+
+
+def test_webhook_worker_logs_sanitized_loop_failure_and_stops(caplog):
+    lease_called = threading.Event()
+
+    def fake_lease(**_kwargs):
+        lease_called.set()
+        raise RuntimeError("dispatcher failed token=top-secret-value at /private/path")
+
+    worker = WebhookWorker(poll_interval=30)
+    with (
+        mock.patch("webhook.lease_deliveries", side_effect=fake_lease),
+        caplog.at_level(logging.ERROR, logger="harpocrates.webhook"),
+    ):
+        worker.start()
+        assert lease_called.wait(1)
+        assert _wait_until(
+            lambda: any(
+                "Error in webhook dispatcher" in record.getMessage()
+                for record in caplog.records
+            )
+        )
+
+        worker.stop()
+        worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if "Error in webhook dispatcher" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "RuntimeError" in messages[0]
+    assert "top-secret-value" not in messages[0]
+    assert "/private/path" not in messages[0]
+    assert "[redacted]" in messages[0]
+
+
+def test_webhook_worker_stopped_before_start_does_not_poll():
+    worker = WebhookWorker(poll_interval=30)
+    worker.stop()
+
+    with mock.patch("webhook.lease_deliveries") as mock_lease:
+        worker.start()
+        worker.join(timeout=1)
+
+    assert not worker.is_alive()
+    mock_lease.assert_not_called()
+    assert worker.running is False

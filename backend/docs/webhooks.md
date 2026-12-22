@@ -228,7 +228,12 @@ row concurrently:
 - status updates are fenced by `lease_token`, so if a lease expires and another
   worker acquires the delivery, the late worker's update is ignored instead of
   overwriting the newer attempt;
-- the worker polls every 2 seconds;
+- the worker polls every 2 seconds and waits on a `threading.Event` between
+  polls, so `stop()` wakes the wait and returns the worker promptly instead of
+  sleeping out the poll interval;
+- dispatcher loop failures are logged with the exception type and the
+  redacted message from `sanitize_exception`, so raw exception text, paths and
+  secret-shaped values do not reach logs;
 - if a worker dies before updating a delivery, the lease expires and the
   delivery becomes eligible again.
 
