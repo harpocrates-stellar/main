@@ -6,15 +6,7 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores([
-    'dist',
-    // These files have pre-existing syntax corruption on main and are being
-    // repaired separately from the blocking-lint rollout.
-    'src/credentialVault.ts',
-    'src/hooks/useEvidence.test.ts',
-    'src/views/StudioView.tsx',
-    'src/workers/proof-worker-manager.ts',
-  ]),
+  globalIgnores(['dist']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [

@@ -204,7 +204,7 @@ def _run_extract_job_success(job_id):
 def test_interrupted_hashing_source_crash_recovery():
     """Job crashes during source hashing; re-leased worker completes successfully."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-1", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -235,7 +235,7 @@ def test_interrupted_hashing_source_crash_recovery():
 def test_interrupted_embedding_crash_recovery():
     """Job crashes during embedding; re-leased worker completes successfully."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-2", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -260,7 +260,7 @@ def test_interrupted_embedding_crash_recovery():
 def test_interrupted_hashing_output_crash_recovery():
     """Job crashes during output hashing; re-leased worker completes successfully."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-3", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -285,7 +285,7 @@ def test_interrupted_hashing_output_crash_recovery():
 def test_interrupted_recording_metadata_crash_recovery():
     """Job crashes during metadata recording (DB write); re-leased worker completes."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-4", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -309,7 +309,7 @@ def test_interrupted_recording_metadata_crash_recovery():
 def test_interrupted_silent_witness_proving_crash_recovery():
     """Job crashes during proof generation; re-leased worker completes successfully."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("silent_witness", {
+    job_id, _ = db.enqueue_job("silent_witness", {
         "video_hash": "aa" * 32,
         "credential_secret": "cred",
         "nullifier_secret": "null",
@@ -335,7 +335,7 @@ def test_interrupted_silent_witness_proving_crash_recovery():
 def test_stale_worker_cannot_commit_after_reassignment():
     """A stale worker that wakes up after reassignment must not overwrite job result."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-5", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -370,7 +370,7 @@ def test_stale_worker_cannot_commit_after_reassignment():
 def test_stale_worker_heartbeat_does_not_extend_lease_after_reassignment():
     """Heartbeat from stale worker after reassignment must not prevent reclamation."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {"metadata": {}, "filename": "video.mp4"})
+    job_id, _ = db.enqueue_job("embed", {"metadata": {}, "filename": "video.mp4"})
 
     db.lease_job("worker-1", ["embed"], lease_duration=10, now=t0)
 
@@ -395,7 +395,7 @@ def test_stale_worker_heartbeat_does_not_extend_lease_after_reassignment():
 def test_concurrent_workers_same_job_only_one_completes():
     """Only one worker can successfully complete a job; other cannot lease it."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-6", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -418,7 +418,7 @@ def test_concurrent_workers_same_job_only_one_completes():
 def test_crash_during_extract_metadata_write_recovery():
     """Extract job crashes during DB metadata write; recovery works."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("extract", {"filename": "video.mp4"})
+    job_id, _ = db.enqueue_job("extract", {"filename": "video.mp4"})
 
     db.lease_job("worker-1", ["extract"], lease_duration=60, now=t0)
 
@@ -441,7 +441,7 @@ def test_crash_during_extract_metadata_write_recovery():
 def test_multiple_crash_recovery_attempts():
     """Job can be crashed and recovered multiple times before success."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {
+    job_id, _ = db.enqueue_job("embed", {
         "metadata": {"proofId": "pid-7", "tier": "standard"},
         "filename": "video.mp4",
     })
@@ -477,7 +477,7 @@ def test_crash_recovery_preserves_job_payload():
         "metadata": {"proofId": "pid-payload", "tier": "premium", "custom": "data"},
         "filename": "important_video.mp4",
     }
-    job_id = db.enqueue_job("embed", original_payload)
+    job_id, _ = db.enqueue_job("embed", original_payload)
 
     db.lease_job("worker-1", ["embed"], lease_duration=10, now=t0)
 
@@ -500,7 +500,7 @@ def test_crash_recovery_preserves_job_payload():
 def test_reclaim_stale_jobs_clears_processing_state_on_re_lease():
     """Re-leasing a reclaimed job clears the stale processing_state."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("silent_witness", {
+    job_id, _ = db.enqueue_job("silent_witness", {
         "video_hash": "bb" * 32,
         "credential_secret": "SECRET-CRED",
         "nullifier_secret": "SECRET-NULL",
@@ -526,7 +526,7 @@ def test_reclaim_stale_jobs_clears_processing_state_on_re_lease():
 def test_worker_shutdown_grace_period_exceeded_job_requeued():
     """Job is re-queued (not failed) when worker shutdown grace period exceeded."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {"metadata": {}, "filename": "video.mp4"})
+    job_id, _ = db.enqueue_job("embed", {"metadata": {}, "filename": "video.mp4"})
 
     db.lease_job("worker-1", ["embed"], lease_duration=60, now=t0)
 
@@ -562,7 +562,7 @@ def test_worker_shutdown_grace_period_exceeded_job_requeued():
 def test_crash_during_verification_tx_recovery():
     """Verify_tx job crashes; recovery picks up and completes."""
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("verify_tx", {"tx_hash": "tx-123"})
+    job_id, _ = db.enqueue_job("verify_tx", {"tx_hash": "tx-123"})
 
     db.lease_job("worker-1", ["verify_tx"], lease_duration=60, now=t0)
 

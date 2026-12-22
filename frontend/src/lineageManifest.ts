@@ -1,4 +1,5 @@
 import { StrKey } from '@stellar/stellar-sdk'
+import { canonicalJson } from './canonicalJson'
 
 export type LineageOperation = 'crop' | 'transcode' | 'blur' | 'redact' | 'compose'
 
@@ -97,6 +98,11 @@ export function createTransformationManifest(input: TransformationManifestInput)
   }
 }
 
+/**
+ * Serialise with the shared canonical JSON encoding (recursive key sorting,
+ * ASCII escaping), matching backend/lineage.py's `json.dumps(sort_keys=True)`.
+ * A key-allowlist replacer would also filter nested objects' keys.
+ */
 export function serializeTransformationManifest(manifest: TransformationManifest): string {
-  return JSON.stringify(manifest, Object.keys(manifest).sort())
+  return canonicalJson(manifest)
 }

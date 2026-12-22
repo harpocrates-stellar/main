@@ -871,6 +871,12 @@ export function orderBatchResults(results: readonly BatchItemResult[]): BatchIte
     .map(({ item }) => item)
 }
 
+type HashClaim = {
+  owner: BatchItemResult
+  duplicates: BatchItemResult[]
+  verificationPromise: Promise<void>
+}
+
 type RunBatchResult = {
   items: BatchItemResult[]
   summary: BatchSummary

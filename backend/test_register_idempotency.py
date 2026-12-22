@@ -277,6 +277,157 @@ class TierIdempotencyBindingTest(unittest.TestCase):
             self.assertEqual(len(jobs_enqueued), 1)
 
 
+class CanonicalEvidenceStatementValidationTest(unittest.TestCase):
+    """Focused coverage for tier and Stellar identifier validation (#1709)."""
+
+    @staticmethod
+    def _valid_strkeys() -> tuple[str, str]:
+        from strkey import make_strkey
+
+        source = make_strkey(6 << 3, bytes(range(32)))
+        contract = make_strkey(2 << 3, bytes(range(32, 64)))
+        return source, contract
+
+    def test_validates_and_normalizes_tier_and_addresses(self) -> None:
+        source, contract = self._valid_strkeys()
+        statement = idem_mod.canonical_evidence_statement(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="  SeAl  ",
+            source_address=f"  {source.lower()}  ",
+            contract_id=contract.lower(),
+        )
+        self.assertEqual(statement["tier"], "seal")
+        self.assertEqual(statement["source_address"], source)
+        self.assertEqual(statement["contract_id"], contract)
+
+        # Equivalent normalized inputs produce the same digest.
+        digest_from_lower = idem_mod.registration_intent_digest(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="silent",
+            source_address=source.lower(),
+            contract_id=contract.lower(),
+        )
+        digest_from_upper = idem_mod.registration_intent_digest(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="SILENT",
+            source_address=source,
+            contract_id=contract,
+        )
+        self.assertEqual(digest_from_lower, digest_from_upper)
+
+    def test_rejects_unsupported_identity_tiers(self) -> None:
+        for bad_tier in ("admin", "verified", "", "   ", None, 123):
+            with self.subTest(tier=bad_tier):
+                with self.assertRaises(ValueError):
+                    idem_mod.canonical_evidence_statement(
+                        video_hash="aa" * 32,
+                        metadata_hash="bb" * 32,
+                        proof_id="cc" * 32,
+                        tier=bad_tier,
+                    )
+                with self.assertRaises(ValueError):
+                    idem_mod.compute_intent_digest(
+                        {
+                            "videoHash": "aa" * 32,
+                            "metadataHash": "bb" * 32,
+                            "proofId": "cc" * 32,
+                            "tier": bad_tier,
+                        }
+                    )
+
+    def test_rejects_malformed_or_wrong_type_stellar_identifiers(self) -> None:
+        source, contract = self._valid_strkeys()
+        bad_source_values = (contract, "not-a-stellar-key", "", 123, source[:-1] + "A")
+        for value in bad_source_values:
+            with self.subTest(field="source_address", value=value):
+                with self.assertRaises(ValueError):
+                    idem_mod.canonical_evidence_statement(
+                        video_hash="aa" * 32,
+                        metadata_hash="bb" * 32,
+                        proof_id="cc" * 32,
+                        tier="source",
+                        source_address=value,
+                    )
+
+        bad_contract_values = (source, "not-a-contract", "", 123, contract[:-1] + "A")
+        for value in bad_contract_values:
+            with self.subTest(field="contract_id", value=value):
+                with self.assertRaises(ValueError):
+                    idem_mod.canonical_evidence_statement(
+                        video_hash="aa" * 32,
+                        metadata_hash="bb" * 32,
+                        proof_id="cc" * 32,
+                        tier="seal",
+                        contract_id=value,
+                    )
+
+    def test_null_identifiers_remain_allowed(self) -> None:
+        statement = idem_mod.canonical_evidence_statement(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="silent",
+            source_address=None,
+            contract_id=None,
+        )
+        self.assertIsNone(statement["source_address"])
+        self.assertIsNone(statement["contract_id"])
+
+    def test_legacy_digest_compatibility_for_pre_normalization_intents(self) -> None:
+        source, contract = self._valid_strkeys()
+        legacy_digest = idem_mod.legacy_registration_intent_digest(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="silent",
+            source_address=source.lower(),
+            contract_id=contract.lower(),
+        )
+        normalized_digest = idem_mod.registration_intent_digest(
+            video_hash="aa" * 32,
+            metadata_hash="bb" * 32,
+            proof_id="cc" * 32,
+            tier="silent",
+            source_address=source,
+            contract_id=contract,
+        )
+        self.assertNotEqual(legacy_digest, normalized_digest)
+
+        tx_hash = "dd" * 32
+        with patch.object(idem_mod, "_db_available", return_value=True), patch.object(
+            idem_mod,
+            "get_registration_intent",
+            return_value={"intent_digest": legacy_digest},
+        ):
+            # Existing legacy binding is accepted idempotently and preserved.
+            self.assertEqual(
+                idem_mod.persist_registration_intent(
+                    tx_hash,
+                    normalized_digest,
+                    legacy_intent_digest=legacy_digest,
+                ),
+                legacy_digest,
+            )
+            # The same legacy digest is not accepted for an unrelated stored intent.
+            with patch.object(
+                idem_mod,
+                "get_registration_intent",
+                return_value={"intent_digest": "ee" * 32},
+            ):
+                with self.assertRaises(idem_mod.IntentConflictError):
+                    idem_mod.persist_registration_intent(
+                        tx_hash,
+                        normalized_digest,
+                        legacy_intent_digest=legacy_digest,
+                    )
+
+
 class LivePendingLockTest(unittest.TestCase):
     def test_live_lock_held_elsewhere_returns_409_without_running_handler(self) -> None:
         @idem_mod.idempotent("register")

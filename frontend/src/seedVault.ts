@@ -1,3 +1,5 @@
+import { estimatePassphraseStrength } from './lib/passphraseStrength'
+
 const BN254_FIELD_MODULUS =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n
 
@@ -70,6 +72,12 @@ export function deriveSeeds(raw: SeedPair): SeedPair {
   if (cSeed.length > 256 || nSeed.length > 256) {
     throw new InvalidSeedError('Seeds must be 256 characters or fewer')
   }
+  if (
+    !estimatePassphraseStrength(cSeed).isAcceptable ||
+    !estimatePassphraseStrength(nSeed).isAcceptable
+  ) {
+    throw new InvalidSeedError('Seeds must meet the minimum passphrase strength')
+  }
 
   return {
     credentialSeed: cSeed,
@@ -78,7 +86,16 @@ export function deriveSeeds(raw: SeedPair): SeedPair {
 }
 
 export function hasSeeds(raw: SeedPair): boolean {
-  return raw.credentialSeed.trim().length > 0 && raw.nullifierSeed.trim().length > 0 && raw.credentialSeed.trim().length <= 256 && raw.nullifierSeed.trim().length <= 256
+  const cSeed = raw.credentialSeed.trim()
+  const nSeed = raw.nullifierSeed.trim()
+  return (
+    cSeed.length > 0 &&
+    nSeed.length > 0 &&
+    cSeed.length <= 256 &&
+    nSeed.length <= 256 &&
+    estimatePassphraseStrength(cSeed).isAcceptable &&
+    estimatePassphraseStrength(nSeed).isAcceptable
+  )
 }
 
 export function createClearSeeds(setter: (value: string) => void): () => void {

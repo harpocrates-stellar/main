@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from config import JOB_FILE_TTL_SECONDS_DEFAULT, load_config
-from db import _JOBS
+from db import _JOBS, enqueue_job
 from errors import GONE
 from storage import sweep_job_files, purge_stale_job_files
 
@@ -206,15 +206,13 @@ def test_download_purged_job_returns_410_with_standard_envelope(tmp_path, monkey
     client = app.test_client()
 
     # Job is marked purged
-    _JOBS[50] = {
-        "id": 50,
-        "type": "embed",
-        "status": "completed",
-        "purged": True,
-        "result": {},
-    }
+    job_id, token = enqueue_job("embed", {"filename": "clip.mp4"})
+    job = _JOBS[job_id]
+    job["status"] = "completed"
+    job["purged"] = True
+    job["result"] = {}
 
-    resp = client.get("/api/jobs/50/download")
+    resp = client.get(f"/api/jobs/{job_id}/download", headers={"X-Job-Token": token})
     assert resp.status_code == 410
     assert resp.headers.get("X-Request-ID") is not None
 
@@ -236,15 +234,13 @@ def test_download_completed_job_with_purged_file_returns_410(tmp_path, monkeypat
     client = app.test_client()
 
     # Job completed, but output file missing (purged from disk)
-    _JOBS[51] = {
-        "id": 51,
-        "type": "embed",
-        "status": "completed",
-        "result": {},
-    }
+    job_id, token = enqueue_job("embed", {"filename": "clip.mp4"})
+    job = _JOBS[job_id]
+    job["status"] = "completed"
+    job["result"] = {}
     # Notice: output file does not exist in tmp_path
 
-    resp = client.get("/api/jobs/51/download")
+    resp = client.get(f"/api/jobs/{job_id}/download", headers={"X-Job-Token": token})
     assert resp.status_code == 410
     data = resp.get_json()
     assert data["ok"] is False
@@ -260,16 +256,14 @@ def test_download_active_job_with_existing_file_returns_200(tmp_path, monkeypatc
 
     client = app.test_client()
 
-    _JOBS[52] = {
-        "id": 52,
-        "type": "embed",
-        "status": "completed",
-        "result": {"source_hash": "a" * 64},
-    }
-    output_file = tmp_path / "job_52_output"
+    job_id, token = enqueue_job("embed", {"filename": "clip.mp4"})
+    job = _JOBS[job_id]
+    job["status"] = "completed"
+    job["result"] = {"source_hash": "a" * 64}
+    output_file = tmp_path / f"job_{job_id}_output"
     output_file.write_bytes(b"dummy video data")
 
-    resp = client.get("/api/jobs/52/download")
+    resp = client.get(f"/api/jobs/{job_id}/download", headers={"X-Job-Token": token})
     assert resp.status_code == 200
     assert resp.data == b"dummy video data"
     assert resp.headers.get("X-Harpocrates-Source-Hash") == "a" * 64

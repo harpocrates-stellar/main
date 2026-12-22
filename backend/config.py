@@ -29,6 +29,8 @@ class AppConfig:
         for field in secret_fields:
             if field in raw:
                 raw[field] = raw[field] is not None
+        # Scoped keys carry owner addresses and credential digests; only the count is logged.
+        raw["register_scoped_keys"] = len(self.register_scoped_keys)
         return raw
     cors_origins: list[str]
     max_content_length: int
@@ -77,6 +79,7 @@ class AppConfig:
     stego_memory_limit_bytes: int = 536_870_912
     stego_cpu_limit_seconds: int = 60
     stego_pool_max_workers: int = 4
+    max_batch_size: int = 100
     # Noir proof generation timeout
     noir_proof_timeout_seconds: int = 180
     # External evidence fetch safety bounds
@@ -173,6 +176,7 @@ def load_config() -> AppConfig:
         retention_classes={"default": 30, "short": 7, "long": 365},
         max_concurrent_requests=_int_env("MAX_CONCURRENT_REQUESTS", 50),
         max_queue_size=_int_env("MAX_QUEUE_SIZE", 100),
+        max_batch_size=_int_env("MAX_BATCH_SIZE", 100),
         max_concurrent_per_identity=_int_env("MAX_CONCURRENT_PER_IDENTITY", 5),
         admission_timeout_seconds=_float_env("ADMISSION_TIMEOUT_SECONDS", 5.0),
         verifier_cache_max_size=_int_env("VERIFIER_CACHE_MAX_SIZE", 10000),

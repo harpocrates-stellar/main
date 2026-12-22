@@ -22,7 +22,7 @@ class _JobsIsolation(unittest.TestCase):
 
 class AttemptHistoryTests(_JobsIsolation):
     def test_lease_progress_and_completion_are_recorded(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         self.assertNotIn("attempts", db.get_job(job_id))
 
         leased = db.lease_job("worker-a", ["embed"])
@@ -40,7 +40,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertIsNotNone(attempt["ended_at"])
 
     def test_release_and_retry_open_a_new_attempt(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker-a", ["embed"])
         db.report_job_progress(job_id, "hashing_source", now=100.0)
         db.fail_job(job_id, "Worker shutdown grace period exceeded", reason="shutdown_grace_exceeded")
@@ -61,7 +61,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertIsNone(second["progress"])
 
     def test_stale_heartbeat_reclaim_closes_the_attempt_as_released(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         leased = datetime(2030, 1, 1, tzinfo=UTC)
         db.lease_job("worker-a", ["embed"], now=leased)
         db.reclaim_stale_jobs(now=leased + timedelta(seconds=301))
@@ -76,7 +76,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertEqual((second["attempt"], second["outcome"]), (2, None))
 
     def test_history_is_bounded_and_keeps_counting(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         total = db.JOB_ATTEMPT_HISTORY_LIMIT + 3
         for _ in range(total):
             db.lease_job("worker-a", ["embed"])
@@ -88,7 +88,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertEqual(attempts[-1]["attempt"], total)
 
     def test_history_at_exactly_the_limit_drops_nothing(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         for _ in range(db.JOB_ATTEMPT_HISTORY_LIMIT):
             db.lease_job("worker-a", ["embed"])
             db.fail_job(job_id, "transient")
@@ -97,7 +97,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertEqual([a["attempt"] for a in attempts], list(range(1, db.JOB_ATTEMPT_HISTORY_LIMIT + 1)))
 
     def test_writes_without_an_open_attempt_leave_history_untouched(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker-a", ["embed"])
         db.complete_job(job_id, {"ok": True})
         before = [dict(a) for a in db.get_job(job_id)["attempts"]]
@@ -108,7 +108,7 @@ class AttemptHistoryTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["attempts"], before)
 
     def test_leased_copy_does_not_alias_the_stored_history(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         leased = db.lease_job("worker-a", ["embed"])
         leased["attempts"][0]["outcome"] = "tampered"
 
@@ -121,7 +121,7 @@ class AttemptPrivacyTests(_JobsIsolation):
     MEDIA = b"\x00\x00\x00\x18ftypmp42"
 
     def test_history_never_contains_payload_paths_or_secrets(self) -> None:
-        job_id = db.enqueue_job(
+        job_id, _ = db.enqueue_job(
             "silent_witness",
             {
                 "filename": "holiday.mp4",
@@ -163,7 +163,7 @@ class AttemptPrivacyTests(_JobsIsolation):
                 self.assertEqual(db._attempt_code(accepted), accepted)
 
     def test_worker_id_that_is_not_a_plain_code_is_not_recorded(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker /srv/private", ["embed"])
 
         self.assertIsNone(db.get_job(job_id)["attempts"][0]["worker_id"])
@@ -203,7 +203,7 @@ class WorkerAttemptTests(_JobsIsolation):
             stop_event.set()
             raise ValueError("cannot read /srv/private/job_1_input.mp4")
 
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         self._run(embed)
 
         (attempt,) = db.get_job(job_id)["attempts"]
@@ -217,7 +217,7 @@ class WorkerAttemptTests(_JobsIsolation):
             time.sleep(0.4)
             return {"late": True}
 
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         self._run(embed, grace=0.1)
 
         attempt = db.get_job(job_id)["attempts"][0]

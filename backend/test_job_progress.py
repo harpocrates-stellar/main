@@ -31,20 +31,21 @@ class _JobsIsolation(unittest.TestCase):
         db._JOBS.clear()
         db._JOBS.update(self._saved_jobs)
 
-    def _running_job(self, job_type: str = "embed", payload: dict | None = None) -> int:
-        job_id = db.enqueue_job(job_type, payload or {})
+    def _running_job(self, job_type: str = "embed", payload: dict | None = None) -> tuple[int, str]:
+        """Return (job_id, token) for a running job."""
+        job_id, token = db.enqueue_job(job_type, payload or {})
         db._JOBS[job_id]["status"] = "running"
-        return job_id
+        return job_id, token
 
 
 class ProgressStoreTests(_JobsIsolation):
     def test_new_job_has_null_progress(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         self.assertIn("progress", db.get_job(job_id))
         self.assertIsNone(db.get_job(job_id)["progress"])
 
     def test_updates_are_throttled_to_one_per_second(self) -> None:
-        job_id = self._running_job()
+        job_id, _ = self._running_job()
         self.assertTrue(db.report_job_progress(job_id, "embedding", 10, now=100.0))
         self.assertFalse(db.report_job_progress(job_id, "embedding", 20, now=100.5))
         self.assertEqual(db.get_job(job_id)["progress"], {"phase": "embedding", "percent": 10.0})
@@ -53,13 +54,13 @@ class ProgressStoreTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["progress"], {"phase": "embedding", "percent": 40.0})
 
     def test_only_running_jobs_accept_progress(self) -> None:
-        pending = db.enqueue_job("embed", {})
+        pending, _ = db.enqueue_job("embed", {})
         self.assertFalse(db.report_job_progress(pending, "embedding", 5, now=1.0))
         self.assertIsNone(db.get_job(pending)["progress"])
         self.assertFalse(db.report_job_progress(999_999, "embedding", 5, now=1.0))
 
     def test_percent_is_clamped_rounded_or_null(self) -> None:
-        job_id = self._running_job()
+        job_id, _ = self._running_job()
         db.report_job_progress(job_id, "embedding", 150, now=1.0)
         self.assertEqual(db.get_job(job_id)["progress"]["percent"], 100.0)
         db.report_job_progress(job_id, "embedding", -3, now=2.0)
@@ -70,7 +71,7 @@ class ProgressStoreTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["progress"], {"phase": "generating_proof", "percent": None})
 
     def test_invalid_progress_is_rejected(self) -> None:
-        job_id = self._running_job()
+        job_id, _ = self._running_job()
         for phase in ("", "   ", None, 7):
             with self.subTest(phase=phase), self.assertRaises(ValueError):
                 db.report_job_progress(job_id, phase, 1, now=1.0)  # type: ignore[arg-type]
@@ -80,12 +81,12 @@ class ProgressStoreTests(_JobsIsolation):
         self.assertIsNone(db.get_job(job_id)["progress"])
 
     def test_long_phase_names_are_truncated(self) -> None:
-        job_id = self._running_job()
+        job_id, _ = self._running_job()
         db.report_job_progress(job_id, "x" * 500, None, now=1.0)
         self.assertEqual(len(db.get_job(job_id)["progress"]["phase"]), db.JOB_PROGRESS_PHASE_MAX_LENGTH)
 
     def test_heartbeat_does_not_overwrite_progress(self) -> None:
-        job_id = self._running_job()
+        job_id, _ = self._running_job()
         db.report_job_progress(job_id, "embedding", 42, now=1.0)
         db.heartbeat_job(job_id, progress=0.5, lease_duration=300)
         self.assertEqual(db.get_job(job_id)["progress"], {"phase": "embedding", "percent": 42.0})
@@ -119,7 +120,7 @@ class ProcessorProgressTests(_JobsIsolation):
         return calls, stored, recorder
 
     def test_embed_reports_phases_and_frame_percent_at_most_once_per_second(self) -> None:
-        job_id = self._running_job("embed", {"metadata": {"proofId": "aa" * 32}, "filename": "clip.mp4"})
+        job_id, _ = self._running_job("embed", {"metadata": {"proofId": "aa" * 32}, "filename": "clip.mp4"})
         calls, stored, recorder = self._record_progress()
 
         def fake_embed(source, output, metadata, progress_callback=None):
@@ -152,7 +153,7 @@ class ProcessorProgressTests(_JobsIsolation):
         self.assertTrue(all(0.0 <= p["percent"] <= 100.0 for p in embedding))
 
     def test_embed_without_frame_count_reports_null_percent(self) -> None:
-        job_id = self._running_job("embed", {"metadata": {}, "filename": "clip.mp4"})
+        job_id, _ = self._running_job("embed", {"metadata": {}, "filename": "clip.mp4"})
         calls, _stored, recorder = self._record_progress()
 
         def fake_embed(source, output, metadata, progress_callback=None):
@@ -171,7 +172,7 @@ class ProcessorProgressTests(_JobsIsolation):
         self.assertIn(("embedding", None), calls)
 
     def test_silent_witness_reports_phase_name_before_proof_generation(self) -> None:
-        job_id = self._running_job(
+        job_id, _ = self._running_job(
             "silent_witness",
             {"video_hash": "aa" * 32, "credential_secret": "CRED-SECRET", "nullifier_secret": "NULL-SECRET"},
         )
@@ -197,26 +198,26 @@ class JobStatusResponseTests(_JobsIsolation):
         self.client = self.app.test_client()
 
     def test_missing_progress_is_null(self) -> None:
-        job_id = db.enqueue_job("embed", {"filename": "clip.mp4", "metadata": {}})
-        response = self.client.get(f"/api/jobs/{job_id}")
+        job_id, token = db.enqueue_job("embed", {"filename": "clip.mp4", "metadata": {}})
+        response = self.client.get(f"/api/jobs/{job_id}", headers={"X-Job-Token": token})
         self.assertEqual(response.status_code, 200)
         body = response.get_json()
         self.assertIs(body["ok"], True)
         self.assertIsNone(body["job"]["progress"])
 
     def test_legacy_float_progress_is_reported_as_null(self) -> None:
-        job_id = self._running_job()
+        job_id, token = self._running_job()
         db._JOBS[job_id]["progress"] = 0.5  # shape written by older heartbeats
-        body = self.client.get(f"/api/jobs/{job_id}").get_json()
+        body = self.client.get(f"/api/jobs/{job_id}", headers={"X-Job-Token": token}).get_json()
         self.assertIsNone(body["job"]["progress"])
 
     def test_progress_is_reported_without_payload_or_internal_fields(self) -> None:
-        job_id = self._running_job(
+        job_id, token = self._running_job(
             "silent_witness",
             {"video_hash": "aa" * 32, "credential_secret": "CRED-SECRET", "nullifier_secret": "NULL-SECRET"},
         )
         db.report_job_progress(job_id, "generating_proof", now=10.0)
-        response = self.client.get(f"/api/jobs/{job_id}")
+        response = self.client.get(f"/api/jobs/{job_id}", headers={"X-Job-Token": token})
         raw = response.get_data(as_text=True)
         job = json.loads(raw)["job"]
         self.assertEqual(job["progress"], {"phase": "generating_proof", "percent": None})
@@ -229,9 +230,9 @@ class JobStatusResponseTests(_JobsIsolation):
             self.assertNotIn(secret, raw)
 
     def test_documented_response_fields(self) -> None:
-        job_id = self._running_job()
+        job_id, token = self._running_job()
         db.report_job_progress(job_id, "embedding", 12.5, now=1.0)
-        job = self.client.get(f"/api/jobs/{job_id}").get_json()["job"]
+        job = self.client.get(f"/api/jobs/{job_id}", headers={"X-Job-Token": token}).get_json()["job"]
         for field in ("id", "type", "status", "result", "progress", "created_at"):
             self.assertIn(field, job)
         self.assertEqual(set(job["progress"]), {"phase", "percent"})
@@ -253,6 +254,19 @@ def _metadata(source: Path) -> dict:
 
 
 class EmbedFrameCallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Embeds run in the shared stego pool; start from fresh children so a
+        # pool forked while another test patched ``stego`` is not reused.
+        stego._reset_stego_pool()
+        self.addCleanup(stego._reset_stego_pool)
+        # The pool children are forked from this test process, which by this
+        # point of a full suite run can already be near the default 512 MiB
+        # RLIMIT_AS. Under that limit a child cannot start the ffmpeg timeout
+        # thread (MemoryError in thread bootstrap) and the embed hangs. These
+        # tests cover frame relay, not the rlimit (test_stego covers that), so
+        # run them in a pool without the address-space cap.
+        stego._get_stego_pool(memory_limit_bytes=0)
+
     def test_callback_receives_every_frame_and_the_total(self) -> None:
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
             self.skipTest("ffmpeg and ffprobe are required")

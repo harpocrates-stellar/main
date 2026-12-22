@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -374,6 +375,18 @@ def load_storage_config() -> StorageConfig | None:
     )
 
 
+class BlobIntegrityError(Exception):
+    """Raised when an existing blob name is presented with different bytes."""
+
+
+def _sha256_file(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as blob_file:
+        while chunk := blob_file.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
 class BlobStore:
     """Write and retrieve encrypted evidence blobs under a root directory.
 
@@ -412,13 +425,28 @@ class BlobStore:
         ValueError
             When *relative_name* would escape the storage root or alias a
             protected path.
-        RuntimeError
+        BlobIntegrityError
+            When the blob already exists with different content. The existing
+            blob is left unchanged and the error names neither blob nor bytes.
+        OSError
             When an I/O error prevents the write.
         """
         destination = self._resolve_destination(relative_name)
         _assert_safe_destination(destination, self._config.protected_paths)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(data)
+        try:
+            blob_file = destination.open("xb")
+        except FileExistsError:
+            # Rewriting identical bytes is a no-op; different bytes never overwrite.
+            existing_digest = _sha256_file(destination)
+            incoming_digest = hashlib.sha256(data).digest()
+            if not hmac.compare_digest(existing_digest, incoming_digest):
+                raise BlobIntegrityError(
+                    "evidence blob already exists with different content"
+                ) from None
+        else:
+            with blob_file:
+                blob_file.write(data)
         return destination
 
     def read(self, relative_name: str) -> bytes:
@@ -453,17 +481,41 @@ class BlobStore:
     def collect_unreferenced(self, referenced_names: set[str]) -> list[Path]:
         """Return paths of blobs not in *referenced_names* (for GC).
 
-        Only files directly inside the storage root are considered; the
-        caller decides whether to delete them.
+        Walks the storage root and any nested sub-directories permitted by
+        :meth:`write`, comparing each file's normalized POSIX relative path
+        against *referenced_names*. Symlinks (both files and directories) are
+        never followed, ensuring collection cannot traverse or report paths
+        outside the storage root. The caller decides whether to delete the
+        returned paths.
         """
         storage_root = self._config.storage_path.resolve()
         if not storage_root.is_dir():
             return []
 
+        normalized_refs = {
+            Path(name.replace("\\", "/")).as_posix()
+            for name in referenced_names
+            if name
+        }
+
         unreferenced: list[Path] = []
-        for entry in storage_root.iterdir():
-            if entry.is_file() and entry.name not in referenced_names:
-                unreferenced.append(entry)
+        for current_root, dirnames, filenames in os.walk(storage_root, followlinks=False):
+            current_dir = Path(current_root)
+            # Never descend into symlinked subdirectories.
+            dirnames[:] = sorted(
+                d for d in dirnames if not (current_dir / d).is_symlink()
+            )
+            for filename in sorted(filenames):
+                entry = current_dir / filename
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                resolved = entry.resolve()
+                try:
+                    rel_posix = resolved.relative_to(storage_root).as_posix()
+                except ValueError:
+                    continue
+                if rel_posix not in normalized_refs:
+                    unreferenced.append(resolved)
         return unreferenced
 
     # ------------------------------------------------------------------

@@ -62,7 +62,7 @@ class DeadlineConfigTests(unittest.TestCase):
 
 class QueueExpiryTests(_JobsIsolation):
     def test_pending_job_expires_after_queue_ttl(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         queued_at = db.get_job(job_id)["_queued_at"]
 
         self.assertEqual(db.expire_queued_jobs(60, now=queued_at + 59.9), 0)
@@ -77,7 +77,7 @@ class QueueExpiryTests(_JobsIsolation):
         self.assertIsNone(db.lease_job("worker-a", ["embed"]))
 
     def test_queue_expiry_never_touches_a_running_job(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         queued_at = db.get_job(job_id)["_queued_at"]
         db.lease_job("worker-a", ["embed"])
 
@@ -85,7 +85,7 @@ class QueueExpiryTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["status"], "running")
 
     def test_retryable_release_restarts_the_queue_clock(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db._JOBS[job_id]["_queued_at"] -= 3600  # waited an hour before the lease
         db.lease_job("worker-a", ["embed"])
         db.fail_job(job_id, "transient", is_fatal=False)
@@ -94,7 +94,7 @@ class QueueExpiryTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["status"], "pending")
 
     def test_stale_heartbeat_reclaim_restarts_the_queue_clock(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db._JOBS[job_id]["_queued_at"] -= 3600  # waited an hour before the lease
         leased = datetime.now(UTC)
         db.lease_job("worker-a", ["embed"], now=leased)
@@ -106,7 +106,7 @@ class QueueExpiryTests(_JobsIsolation):
         self.assertEqual(db.expire_queued_jobs(60, now=reclaimed_at.timestamp() + 60), 1)
 
     def test_disabled_queue_expiry_keeps_previous_behaviour(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db._JOBS[job_id]["_queued_at"] -= 10 * 86_400
 
         self.assertEqual(db.expire_queued_jobs(0), 0)
@@ -115,7 +115,7 @@ class QueueExpiryTests(_JobsIsolation):
 
 class ExecutionTimeoutTests(_JobsIsolation):
     def test_running_job_times_out_after_execution_timeout(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         started_at = db.lease_job("worker-a", ["embed"])["_started_at"]
 
         self.assertFalse(db.time_out_job(job_id, 30, now=started_at + 29.9))
@@ -129,7 +129,7 @@ class ExecutionTimeoutTests(_JobsIsolation):
         self.assertTrue(db.job_writer_active(job_id))
 
     def test_time_spent_in_the_queue_does_not_count_as_execution(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db._JOBS[job_id]["_queued_at"] -= 3600  # long wait in the queue
         db._JOBS[job_id]["created_at"] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         db.lease_job("worker-a", ["embed"])
@@ -138,7 +138,7 @@ class ExecutionTimeoutTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["status"], "running")
 
     def test_late_result_after_timeout_is_dropped(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         started_at = db.lease_job("worker-a", ["embed"])["_started_at"]
         with self.assertLogs("db", level="WARNING"):
             db.time_out_job(job_id, 30, now=started_at + 31)
@@ -153,7 +153,7 @@ class ExecutionTimeoutTests(_JobsIsolation):
         self.assertTrue(any("job_deadline_final" in line for line in logs.output))
 
     def test_finished_job_is_never_timed_out(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         started_at = db.lease_job("worker-a", ["embed"])["_started_at"]
         db.complete_job(job_id, {"ok": True})
 
@@ -173,7 +173,7 @@ class ArtifactCleanupTests(_JobsIsolation):
     def test_artifacts_are_kept_while_the_timed_out_process_is_still_writing(self) -> None:
         with TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            job_id = db.enqueue_job("embed", {})
+            job_id, _ = db.enqueue_job("embed", {})
             started_at = db.lease_job("worker-a", ["embed"])["_started_at"]
             with self.assertLogs("db", level="WARNING"):
                 db.time_out_job(job_id, 30, now=started_at + 31)
@@ -189,7 +189,7 @@ class ArtifactCleanupTests(_JobsIsolation):
             self.assertFalse(output.exists())
 
     def test_release_without_a_deadline_reports_nothing_to_clean(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker-a", ["embed"])
         db.complete_job(job_id, {"ok": True})
 
@@ -200,7 +200,7 @@ class ConcurrencyTests(_JobsIsolation):
     def test_timeout_and_completion_racing_leave_one_consistent_outcome(self) -> None:
         for _ in range(50):
             db._JOBS.clear()
-            job_id = db.enqueue_job("embed", {})
+            job_id, _ = db.enqueue_job("embed", {})
             started_at = db.lease_job("worker-a", ["embed"])["_started_at"]
             barrier = threading.Barrier(2)
 
@@ -272,7 +272,7 @@ class WorkerDeadlineTests(_JobsIsolation):
                 time.sleep(0.3)
                 stop_event.set()
 
-            job_id = db.enqueue_job("embed", {})
+            job_id, _ = db.enqueue_job("embed", {})
             observer = threading.Thread(target=observe_then_stop)
             observer.start()
             with patch.object(worker, "init_db"), \
@@ -331,8 +331,8 @@ class WorkerDeadlineTests(_JobsIsolation):
                 zombie_done.set()
             return released
 
-        first_id = db.enqueue_job("embed", {})
-        second_id = db.enqueue_job("embed", {})
+        first_id, _ = db.enqueue_job("embed", {})
+        second_id, _ = db.enqueue_job("embed", {})
         with patch.object(worker, "init_db"), \
                 patch.object(worker, "process_embed", side_effect=embed), \
                 patch.object(worker, "heartbeat_loop", side_effect=fake_heartbeat_loop), \

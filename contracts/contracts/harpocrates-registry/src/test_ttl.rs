@@ -362,3 +362,40 @@ fn test_dispute_ttl_extension_and_ledger_advancement() {
     assert_eq!(client.get_open_dispute_count(&proof_id), 2);
     assert!(client.get_proof(&proof_id).is_some());
 }
+
+fn setup_env() -> (Env, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    (env, admin)
+}
+
+#[test]
+fn proof_ttl_accepts_minimum_and_maximum() {
+    let (env, admin) = setup_env();
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
+
+    client.set_proof_ttl(&admin, &1);
+    assert_eq!(client.get_proof_ttl(), 1);
+
+    client.set_proof_ttl(&admin, &MAX_PROOF_TTL_SECS);
+    assert_eq!(client.get_proof_ttl(), MAX_PROOF_TTL_SECS);
+}
+
+#[test]
+fn proof_ttl_rejects_zero_and_values_above_maximum() {
+    let (env, admin) = setup_env();
+    let contract_id = env.register(HarpocratesRegistry, ());
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+    client.init(&admin);
+
+    for invalid_ttl in [0, MAX_PROOF_TTL_SECS + 1] {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            client.set_proof_ttl(&admin, &invalid_ttl);
+        }));
+        assert!(result.is_err(), "invalid proof TTL {invalid_ttl} must fail");
+        assert_eq!(client.get_proof_ttl(), DEFAULT_PROOF_TTL_SECS);
+    }
+}

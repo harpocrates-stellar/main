@@ -32,6 +32,14 @@ describe('createTransformationManifest', () => {
     expect(serializeTransformationManifest(manifest)).toContain('"operationType":"crop"')
   })
 
+  it('serializes every field with recursively sorted keys (#1754)', () => {
+    const manifest = createTransformationManifest(validInput())
+    const json = serializeTransformationManifest(manifest)
+
+    expect(JSON.parse(json)).toEqual(manifest)
+    expect(Object.keys(JSON.parse(json))).toEqual(Object.keys(manifest).sort())
+  })
+
   it('rejects unsupported operation types', () => {
     expect(() => createTransformationManifest(validInput({ operationType: 'unknown' as never })))
       .toThrow('Unsupported lineage operation')
