@@ -102,12 +102,13 @@ Action kinds represent the administrative operations supported by the timelock m
 ### 4. Emergency Execution (`emergency_execute_timelock`)
 - **Caller**: Admin only (`require_admin`).
 - **Execution Rules & Preconditions**:
+  - **Admin Council Gate**: Rejected with `RegistryError::InsufficientApprovals` (Code `89`) whenever an admin council is active (`ledger().timestamp() >= council.effective_at`), mirroring other council-gated entry points. When no council is configured (or while a configured council is still pending before `effective_at`), single-admin emergency execution remains available.
   - Bypasses the timelock delay (`min_execution_at` is ignored).
   - Proposal must exist (`ProposalNotFound`, Code `31`).
   - Proposal must not already be executed (`ProposalAlreadyExecuted`, Code `33`).
   - Proposal must not be cancelled (`ProposalCancelled`, Code `34`).
-  - **UpgradeWasm Restriction**: `UpgradeWasm` (`action == 6`) is **strictly disallowed** for emergency execution; calling `emergency_execute_timelock` on an `UpgradeWasm` proposal panics with `RegistryError::InvalidProposalAction` (Code `35`). In-place contract bytecode upgrades CANNOT bypass the timelock delay under any circumstances to ensure transparency and community review.
-  - Can be called immediately after proposal creation when urgent remediation is required for other supported actions (e.g. revoking a compromised issuer or replacing a malfunctioning verifier).
+  - **UpgradeWasm & Delay Restriction**: `UpgradeWasm` (`action == 6`) and `SetTimelockMinDelay` (`action == 7`) are **strictly disallowed** for emergency execution; calling `emergency_execute_timelock` on either panics with `RegistryError::InvalidProposalAction` (Code `35`). In-place contract bytecode upgrades and timelock delay changes CANNOT bypass the timelock delay under any circumstances to ensure transparency and community review.
+  - Can be called immediately after proposal creation when no admin council is active and urgent remediation is required for other supported actions (e.g. revoking a compromised issuer or replacing a malfunctioning verifier).
 - **Effect**:
   - Marks `executed = true`.
   - Dispatches action via `dispatch_timelocked_action`.
@@ -128,6 +129,7 @@ Action kinds represent the administrative operations supported by the timelock m
 | `37` | `ProposalsSaturated` | Resource | Active pending proposal count reached `MAX_PENDING_TIMELOCK_PROPOSALS` (`16`). |
 | `38` | `InvalidTimelockDelay` | Malformed | Delay is `0` or exceeds `MAX_TIMELOCK_MIN_DELAY_SECS` (`604_800` seconds / 7 days). |
 | `39` | `AlreadyCancelled` | State | Attempted cancellation of a proposal that is already cancelled. |
+| `89` | `InsufficientApprovals` | Auth | Attempted single-admin `emergency_execute_timelock` (or council-gated timelock execution) while an admin council is active. |
 | `120` | `TimelockDecreaseRequiresProposal` | State | Attempted direct decrease of the timelock minimum delay via `set_timelock_min_delay_secs`; decreases must be routed through a timelocked `SetTimelockMinDelay` proposal. |
 
 ---

@@ -3917,6 +3917,9 @@ impl HarpocratesRegistry {
 
     pub fn emergency_execute_timelock(env: Env, admin: Address, proposal_id: u32) {
         require_admin(&env, &admin);
+        if is_council_active(&env) {
+            panic_with_error!(&env, RegistryError::InsufficientApprovals);
+        }
         let proposal = get_timelock_proposal_or_panic(&env, proposal_id);
         if proposal.executed {
             panic_with_error!(&env, RegistryError::ProposalAlreadyExecuted);
@@ -11092,6 +11095,8 @@ pub(crate) mod event_test_utils {
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_admin_council;
 #[cfg(test)]
 mod test_aggregation;
 #[cfg(test)]
