@@ -186,3 +186,12 @@ No new deployment step is required. To use the feature after upgrading:
   is observable by anyone, including an attacker deciding when to retry.
   This is an intentional tradeoff: pause status is operational metadata, not
   evidence, and hiding it would not meaningfully slow a determined attacker.
+- Scoped registration pauses are separate from timelocked emergency execution
+  (`emergency_execute_timelock`). While an admin council is active,
+  `emergency_execute_timelock` is rejected for a single admin with
+  `RegistryError::InsufficientApprovals` (#89) — mirroring other
+  council-gated administrative entry points — so a single admin cannot skip
+  the timelock delay while multi-party governance is in effect. Single-admin
+  `emergency_execute_timelock` remains available only when no council is
+  configured (or before a pending council reaches its `effective_at`
+  timestamp).

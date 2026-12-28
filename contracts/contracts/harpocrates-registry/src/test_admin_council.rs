@@ -121,7 +121,10 @@ fn test_set_admin_council_timelock_delay() {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         client.set_revocation_root(&admin, &root2);
     }));
-    assert!(res.is_err(), "Single admin should be blocked once council is active");
+    assert!(
+        res.is_err(),
+        "Single admin should be blocked once council is active"
+    );
 }
 
 #[test]
@@ -213,7 +216,10 @@ fn test_threshold_enforcement_2_of_3() {
     let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         client.execute_council_proposal(&caller, &proposal_id);
     }));
-    assert!(res2.is_err(), "already executed proposal cannot be executed again");
+    assert!(
+        res2.is_err(),
+        "already executed proposal cannot be executed again"
+    );
 }
 
 #[test]
@@ -225,13 +231,14 @@ fn test_threshold_enforcement_3_of_3() {
     let m2 = Address::generate(&env);
     let m3 = Address::generate(&env);
 
+    // Setup an issuer before council becomes active
+    let issuer = Address::generate(&env);
+    client.add_issuer(&admin, &issuer, &b32(&env, 0x11));
+
     client.set_admin_council(&admin, &vec![&env, m1.clone(), m2.clone(), m3.clone()], &3);
     advance_time(&env, DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1);
 
-    // Setup an issuer
-    let issuer = Address::generate(&env);
-    // Issuer addition is done before council is locked or via single-admin before council
-    // Here we can test revoking an issuer (action 2)
+    // Revoke the issuer via council (action 2)
     let proposal_id = client.propose_council_action(
         &m1,
         &(CouncilAction::RevokeIssuer as u32),
@@ -247,7 +254,10 @@ fn test_threshold_enforcement_3_of_3() {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         client.execute_council_proposal(&caller, &proposal_id);
     }));
-    assert!(res.is_err(), "2-of-3 approvals must fail when threshold is 3");
+    assert!(
+        res.is_err(),
+        "2-of-3 approvals must fail when threshold is 3"
+    );
 
     // 3rd approval
     client.approve_council_proposal(&m3, &proposal_id);
@@ -442,17 +452,157 @@ fn test_timelock_single_admin_bypass_blocked_when_council_active() {
     assert!(client.get_admin_council().is_some());
 
     // Single admin cannot emergency execute the timelocked verifier proposal without council
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.emergency_execute_timelock(&admin, &proposal_id);
-    }));
-    assert!(res.is_err(), "emergency execute must be blocked when council is active");
+    assert_eq!(
+        client.try_emergency_execute_timelock(&admin, &proposal_id),
+        Err(Ok(RegistryError::InsufficientApprovals.into())),
+        "emergency execute must be blocked with InsufficientApprovals when council is active"
+    );
+    assert!(client.get_verifier().is_none());
+    assert!(!client.get_timelock_proposal(&proposal_id).unwrap().executed);
 
     // Normal execution of timelocked verifier proposal is also blocked
     let caller = Address::generate(&env);
-    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        client.execute_timelocked_proposal(&caller, &proposal_id);
-    }));
-    assert!(res2.is_err(), "timelocked execute must be blocked when council is active");
+    assert_eq!(
+        client.try_execute_timelocked_proposal(&caller, &proposal_id),
+        Err(Ok(RegistryError::InsufficientApprovals.into())),
+        "timelocked execute must be blocked with InsufficientApprovals when council is active"
+    );
+}
+
+#[test]
+fn test_emergency_execute_timelock_allowed_without_council() {
+    let (env, contract_id, admin) = setup_admin();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+
+    assert!(client.get_admin_council().is_none());
+
+    let target_verifier = Address::generate(&env);
+    let proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetVerifier as u32),
+        &target_verifier,
+        &b32(&env, 0),
+    );
+
+    client.emergency_execute_timelock(&admin, &proposal_id);
+    assert_eq!(client.get_verifier().unwrap(), target_verifier);
+    assert!(client.get_timelock_proposal(&proposal_id).unwrap().executed);
+}
+
+#[test]
+fn test_emergency_execute_timelock_boundary_pending_vs_active_council() {
+    let (env, contract_id, admin) = setup_admin();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+
+    let mut ttl_bytes = [0u8; 32];
+    ttl_bytes[..8].copy_from_slice(&3600u64.to_be_bytes());
+    let ttl_payload = BytesN::from_array(&env, &ttl_bytes);
+
+    let ttl_proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetProofTtl as u32),
+        &admin,
+        &ttl_payload,
+    );
+    let verifier_target = Address::generate(&env);
+    let verifier_proposal_id = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetVerifier as u32),
+        &verifier_target,
+        &b32(&env, 0),
+    );
+
+    // Configure council; it is pending until now + DEFAULT_TIMELOCK_MIN_DELAY_SECS
+    let m1 = Address::generate(&env);
+    let m2 = Address::generate(&env);
+    client.set_admin_council(&admin, &vec![&env, m1.clone(), m2.clone()], &2);
+
+    // 1 second before effective_at: council is still pending, so single-admin emergency execute works
+    advance_time(&env, DEFAULT_TIMELOCK_MIN_DELAY_SECS - 1);
+    assert!(client.get_admin_council().is_none());
+    assert!(client.get_pending_admin_council().is_some());
+
+    client.emergency_execute_timelock(&admin, &ttl_proposal_id);
+    assert_eq!(client.get_proof_ttl(), 3600);
+    assert!(
+        client
+            .get_timelock_proposal(&ttl_proposal_id)
+            .unwrap()
+            .executed
+    );
+
+    // At exact effective_at boundary: council becomes active, blocking single-admin emergency execute
+    advance_time(&env, 1);
+    assert!(client.get_admin_council().is_some());
+
+    assert_eq!(
+        client.try_emergency_execute_timelock(&admin, &verifier_proposal_id),
+        Err(Ok(RegistryError::InsufficientApprovals.into()))
+    );
+    assert!(client.get_verifier().is_none());
+    assert!(
+        !client
+            .get_timelock_proposal(&verifier_proposal_id)
+            .unwrap()
+            .executed
+    );
+}
+
+#[test]
+fn test_emergency_execute_timelock_blocked_for_all_actions_when_council_active() {
+    let (env, contract_id, admin) = setup_admin();
+    let client = HarpocratesRegistryClient::new(&env, &contract_id);
+
+    let issuer = Address::generate(&env);
+    client.add_issuer(&admin, &issuer, &b32(&env, 0x11));
+    let root = b32(&env, 0x22);
+    client.add_credential_root(&admin, &root, &b32(&env, 0x33));
+
+    let mut ttl_bytes = [0u8; 32];
+    ttl_bytes[..8].copy_from_slice(&7200u64.to_be_bytes());
+    let ttl_payload = BytesN::from_array(&env, &ttl_bytes);
+
+    let p_revoke_issuer = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::RevokeIssuer as u32),
+        &issuer,
+        &b32(&env, 0),
+    );
+    let p_set_ttl = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::SetProofTtl as u32),
+        &admin,
+        &ttl_payload,
+    );
+    let p_revoke_root = client.propose_timelocked_action(
+        &admin,
+        &(ProposalAction::RevokeCredentialRoot as u32),
+        &admin,
+        &root,
+    );
+
+    // Activate council
+    let m1 = Address::generate(&env);
+    let m2 = Address::generate(&env);
+    client.set_admin_council(&admin, &vec![&env, m1.clone(), m2.clone()], &2);
+    advance_time(&env, DEFAULT_TIMELOCK_MIN_DELAY_SECS + 1);
+    assert!(client.get_admin_council().is_some());
+
+    for proposal_id in [p_revoke_issuer, p_set_ttl, p_revoke_root] {
+        assert_eq!(
+            client.try_emergency_execute_timelock(&admin, &proposal_id),
+            Err(Ok(RegistryError::InsufficientApprovals.into()))
+        );
+        assert!(!client.get_timelock_proposal(&proposal_id).unwrap().executed);
+    }
+
+    // Underlying state must remain untouched
+    assert!(client.get_issuer(&issuer).unwrap().active);
+    assert_eq!(client.get_proof_ttl(), DEFAULT_PROOF_TTL_SECS);
+    assert_eq!(
+        client.get_credential_root(&root).unwrap().status,
+        STATUS_REGISTERED
+    );
 }
 
 // ---------------------------------------------------------------------------
