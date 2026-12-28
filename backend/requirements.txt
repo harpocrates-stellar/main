@@ -8,4 +8,4 @@ cryptography==51.0.1
 flask-limiter==4.1.1
 opentelemetry-api==1.45.0
 opentelemetry-sdk==1.45.0
-opentelemetry-exporter-otlp-proto-http==1.45.0
+opentelemetry-exporter-otlp-proto-http==1.46.2
