@@ -20,6 +20,22 @@ from typing import Dict, List, Optional, Set, Tuple
 # Privacy-preserving matchers. We only log the category of the violation, never the matched text.
 STELLAR_SECRET_REGEX = re.compile(rb'\bS[A-Z2-7]{55}\b')
 PRIVATE_KEY_REGEX = re.compile(rb'-----BEGIN (?:RSA |EC |DSA |OPENSSH |AGE )?PRIVATE KEY')
+KEY_ASSIGNMENT_REGEX = re.compile(
+    rb"^\s*(?:export\s+)?(?:MASTER_ENCRYPTION_KEY|BACKUP_ENCRYPTION_KEY|"
+    rb"REGISTER_API_KEY(?:_PREVIOUS)?|REGISTER_SCOPED_KEYS|METRICS_TOKEN|"
+    rb"STELLAR_SECRET_KEY|SECRET_KEY|PRIVATE_KEY)\s*=\s*(.*?)\s*$",
+    re.IGNORECASE,
+)
+PROVER_FIELD_REGEX = re.compile(
+    rb"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*(?:#.*)?$"
+)
+PROVER_SECRET_FIELD_REGEX = re.compile(
+    r"(?:secret|witness|seed|blinding|private|leaf)", re.IGNORECASE
+)
+PROVER_PLACEHOLDER_REGEX = re.compile(
+    rb"(?:0+|0x0+|false|null|none|placeholder|<[^>]+>|your[_ -].*|changeme|example)",
+    re.IGNORECASE,
+)
 
 RULES: Tuple[Tuple[str, re.Pattern[bytes]], ...] = (
     ("stellar_secret_key", STELLAR_SECRET_REGEX),
@@ -70,6 +86,60 @@ def rule_matches(entry_rule: str, finding_rule: str) -> bool:
     if entry_rule == "secrets violation: private key detected":
         return True
     return False
+
+
+def _is_example_file(file_path: Path) -> bool:
+    return file_path.name.lower().endswith(".example")
+
+
+def _has_key_assignment(line: bytes, file_path: Path) -> bool:
+    match = KEY_ASSIGNMENT_REGEX.search(line)
+    if not match:
+        return False
+    value = match.group(1).strip()
+    if value.startswith((b"'", b'"')):
+        quote = value[:1]
+        end = value.find(quote, 1)
+        value = value[1:end] if end >= 0 else value[1:]
+    else:
+        value = value.split(b" #", 1)[0].strip()
+        if value.startswith(b"#"):
+            value = b""
+        if file_path.suffix.lower() == ".py" and any(
+            marker in value for marker in (b",", b"(", b")")
+        ):
+            return False
+    return bool(value)
+
+
+def _has_populated_prover_secret(line: bytes) -> bool:
+    match = PROVER_FIELD_REGEX.search(line)
+    if not match or not PROVER_SECRET_FIELD_REGEX.search(
+        match.group(1).decode("ascii")
+    ):
+        return False
+    value = match.group(2).strip()
+    if value.startswith((b"'", b'"')):
+        quote = value[:1]
+        end = value.find(quote, 1)
+        value = value[1:end] if end >= 0 else value[1:]
+    value = value.strip()
+    return bool(value) and not PROVER_PLACEHOLDER_REGEX.fullmatch(value)
+
+
+def _line_rules(line: bytes, file_path: Path) -> list[tuple[str, str]]:
+    matches = [
+        (rule_name, "secrets violation: private key detected")
+        for rule_name, regex in RULES
+        if regex.search(line)
+    ]
+    if not _is_example_file(file_path) and _has_key_assignment(line, file_path):
+        matches.append(("key_assignment", "secrets violation: key assignment detected"))
+    if file_path.name == "Prover.toml" and _has_populated_prover_secret(line):
+        matches.append(
+            ("prover_witness", "witness violation: populated prover secret detected")
+        )
+    return matches
 
 
 def load_baseline(baseline_path: Path) -> List[Dict[str, str]]:
@@ -167,13 +237,10 @@ def find_secrets(file_path: Path, repo_root: Path | None = None) -> List[Dict[st
 
     for line in content.splitlines():
         line_hash = compute_line_hash(line)
-        for rule_name, regex in RULES:
-            if regex.search(line):
-                findings.append({
-                    "path": rel_path,
-                    "rule": rule_name,
-                    "line_hash": line_hash,
-                })
+        for rule_name, _ in _line_rules(line, file_path):
+            findings.append(
+                {"path": rel_path, "rule": rule_name, "line_hash": line_hash}
+            )
     return findings
 
 
@@ -236,30 +303,34 @@ def scan_file(
     if b"harpocrates:ignore-file" not in content and b"trufflehog:ignore" not in content:
         for line in content.splitlines():
             line_hash = compute_line_hash(line)
-            for rule_name, regex in RULES:
-                if regex.search(line):
-                    # Check baseline suppression
-                    matched = False
-                    if baseline is not None:
-                        for idx, entry in enumerate(baseline):
-                            entry_path = entry.get("path", "").replace("\\", "/")
-                            if (
-                                (entry_path == rel_path or rel_path.endswith("/" + entry_path) or entry_path.endswith("/" + rel_path) or entry_path == Path(file_path).name)
-                                and entry.get("line_hash") == line_hash
-                                and rule_matches(entry.get("rule", ""), rule_name)
-                            ):
-                                matched = True
-                                if matched_entries is not None:
-                                    matched_entries.add(idx)
-                                break
-                    if matched:
-                        continue
+            for rule_name, message in _line_rules(line, file_path):
+                # Check baseline suppression
+                matched = False
+                if baseline is not None:
+                    for idx, entry in enumerate(baseline):
+                        entry_path = entry.get("path", "").replace("\\", "/")
+                        if (
+                            (
+                                entry_path == rel_path
+                                or rel_path.endswith("/" + entry_path)
+                                or entry_path.endswith("/" + rel_path)
+                                or entry_path == Path(file_path).name
+                            )
+                            and entry.get("line_hash") == line_hash
+                            and rule_matches(entry.get("rule", ""), rule_name)
+                        ):
+                            matched = True
+                            if matched_entries is not None:
+                                matched_entries.add(idx)
+                            break
+                if matched:
+                    continue
 
-                    # Check allowlist for synthetic test fixtures and suites
-                    if is_secret_allowlisted(file_path, repo_root=repo_root):
-                        continue
+                # Check allowlist for synthetic test fixtures and suites
+                if is_secret_allowlisted(file_path, repo_root=repo_root):
+                    continue
 
-                    errors.append("secrets violation: private key detected")
+                errors.append(message)
 
     return errors
 
