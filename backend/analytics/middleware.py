@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 import time
 from typing import Any, Callable, Iterable, Optional, Set
 
@@ -31,6 +32,9 @@ _DEFAULT_EXCLUDED_PATHS: Set[str] = {
     "/readiness",
     "/metrics",
 }
+
+HTTP_PROGRESS_DOMAIN = "http"
+HTTP_REQUEST_COMPLETED_OP = "http_request_completed"
 
 
 class AnalyticsMiddleware:
@@ -70,10 +74,16 @@ class AnalyticsMiddleware:
         return "v1:" + digest[:16]
 
     def build_context_from_environ(self, environ: dict) -> RequestContext:
+        """Build a privacy-safe ``RequestContext`` from a WSGI ``environ``.
+
+        When ``HTTP_X_REQUEST_ID`` is missing or empty, a fallback identifier
+        is generated with ``secrets.token_hex(8)`` (``req-v1:<16 hex>``) rather
+        than hashing ``environ``, so cookies and authorization headers never
+        enter the request-id material.
+        """
         rid = environ.get("HTTP_X_REQUEST_ID")
         if not rid:
-            random_hex = hashlib.sha256((str(time.time_ns()) + str(environ)).encode("utf-8")).hexdigest()[:16]
-            rid = "req-v1:" + random_hex
+            rid = "req-v1:" + secrets.token_hex(8)
         request_id_tag = self._versioned_tag(rid)
 
         raw_account = environ.get("HTTP_X_USER_TAG")
@@ -134,6 +144,12 @@ class AnalyticsMiddleware:
         duration_seconds: float,
         bytes_sent: int = 0,
     ) -> None:
+        """Record post-response HTTP metrics and progress.
+
+        Durations are measured using ``time.monotonic()`` in ``wrap_wsgi`` and
+        HTTP completions are recorded under ``HTTP_REQUEST_COMPLETED_OP``
+        (``"http_request_completed"``) rather than the RPC progress counter.
+        """
         try:
             context.status_code = status_code
         except Exception:
@@ -165,11 +181,11 @@ class AnalyticsMiddleware:
                 pass
 
         if metrics is not None and hasattr(metrics, "progress_tick"):
-            metrics.progress_tick("network", "rpc_completed")
+            metrics.progress_tick(HTTP_PROGRESS_DOMAIN, HTTP_REQUEST_COMPLETED_OP)
 
         if self.engine is not None and hasattr(self.engine, "record_progress"):
             try:
-                self.engine.record_progress("network", "rpc_completed", context)
+                self.engine.record_progress(HTTP_PROGRESS_DOMAIN, HTTP_REQUEST_COMPLETED_OP, context)
             except Exception:
                 pass
 
@@ -184,7 +200,7 @@ class AnalyticsMiddleware:
                 return self._wsgi_app(environ, start_response)
             return iter([])
 
-        start_time = time.time()
+        start_time = time.monotonic()
         context = self.build_context_from_environ(environ)
 
         captured_status: list = [None]
@@ -218,7 +234,7 @@ class AnalyticsMiddleware:
         try:
             response_iter = self._wsgi_app(environ, _tracking_start_response)
         except Exception as e:
-            duration = time.time() - start_time
+            duration = max(0.0, time.monotonic() - start_time)
             self.record_post_response(context, 500, duration, 0)
             if self.engine is not None and hasattr(self.engine, "record_error"):
                 try:
@@ -240,7 +256,7 @@ class AnalyticsMiddleware:
                         pass
                     yield chunk
             finally:
-                duration = time.time() - start_time
+                duration = max(0.0, time.monotonic() - start_time)
                 status_val = captured_status[0]
                 status_code = 0
                 if isinstance(status_val, str):

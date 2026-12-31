@@ -10,10 +10,13 @@ from typing import Any, Optional, Tuple
 from flask import Response, has_request_context, jsonify, request
 
 from db import Jsonb, get_connection
+from envelope import ALLOWED_TIERS
+from strkey import validate_contract_id, validate_source_address
 
 INTENT_STATEMENT_VERSION = "harpocrates.registration_intent.v1"
 _INTENT_DOMAIN_PREFIX = b"harpocrates:registration-intent:v1:"
 REGISTRATION_INTENT_REQUEST_TYPE = "registration_intent"
+SUPPORTED_IDENTITY_TIERS = frozenset(ALLOWED_TIERS)
 
 
 class IntentConflictError(ValueError):
@@ -59,6 +62,42 @@ def canonical_evidence_statement(
     Privacy: contains only content/metadata hashes, proof identifier, tier,
     and public Stellar identifiers — never raw media, metadata envelopes,
     witness values, or credentials.
+
+    ``tier`` must be one of the supported identity tiers (case-insensitive,
+    normalized to lowercase). ``source_address`` and ``contract_id`` are
+    validated as Stellar StrKeys and normalized to uppercase when present.
+    """
+    if not isinstance(tier, str) or not tier.strip():
+        raise ValueError("tier must be a non-empty string")
+    normalized_tier = tier.strip().lower()
+    if normalized_tier not in SUPPORTED_IDENTITY_TIERS:
+        raise ValueError(
+            "tier must be one of: " + ", ".join(sorted(SUPPORTED_IDENTITY_TIERS))
+        )
+    return {
+        "version": INTENT_STATEMENT_VERSION,
+        "video_hash": _normalize_hex_32(video_hash, "video_hash"),
+        "metadata_hash": _normalize_hex_32(metadata_hash, "metadata_hash"),
+        "proof_id": _normalize_hex_32(proof_id, "proof_id"),
+        "tier": normalized_tier,
+        "source_address": validate_source_address(source_address),
+        "contract_id": validate_contract_id(contract_id),
+    }
+
+
+def _legacy_canonical_evidence_statement(
+    *,
+    video_hash: object,
+    metadata_hash: object,
+    proof_id: object,
+    tier: object,
+    source_address: object = None,
+    contract_id: object = None,
+) -> dict[str, Any]:
+    """Previous v1 normalization (no tier restriction, trimming only).
+
+    Used solely to recompute digests that were persisted before identifier
+    validation/case normalization so existing intent bindings stay compatible.
     """
     if not isinstance(tier, str) or not tier.strip():
         raise ValueError("tier must be a non-empty string")
@@ -73,6 +112,11 @@ def canonical_evidence_statement(
     }
 
 
+def _digest_statement(canonical: dict[str, Any]) -> str:
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(_INTENT_DOMAIN_PREFIX + encoded).hexdigest()
+
+
 def compute_intent_digest(statement: dict[str, Any]) -> str:
     """Compute the domain-separated SHA-256 digest of a canonical evidence statement."""
     if not isinstance(statement, dict):
@@ -85,8 +129,29 @@ def compute_intent_digest(statement: dict[str, Any]) -> str:
         source_address=statement.get("source_address") if "source_address" in statement else statement.get("sourceAddress"),
         contract_id=statement.get("contract_id") if "contract_id" in statement else statement.get("contractId"),
     )
-    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(_INTENT_DOMAIN_PREFIX + encoded).hexdigest()
+    return _digest_statement(canonical)
+
+
+def legacy_registration_intent_digest(
+    *,
+    video_hash: object,
+    metadata_hash: object,
+    proof_id: object,
+    tier: object,
+    source_address: object = None,
+    contract_id: object = None,
+) -> str:
+    """Recompute a pre-validation v1 digest for compatibility with stored intents."""
+    return _digest_statement(
+        _legacy_canonical_evidence_statement(
+            video_hash=video_hash,
+            metadata_hash=metadata_hash,
+            proof_id=proof_id,
+            tier=tier,
+            source_address=source_address,
+            contract_id=contract_id,
+        )
+    )
 
 
 def registration_intent_digest(
@@ -130,26 +195,44 @@ def persist_registration_intent(
     intent_digest: str,
     *,
     expires_at: Optional[datetime.datetime] = None,
+    legacy_intent_digest: Optional[str] = None,
 ) -> str:
     """Persist an approved registration intent digest keyed by ``tx_hash``.
 
     Idempotent when the same ``(tx_hash, intent_digest)`` is persisted again.
-    Raises ``IntentConflictError`` if ``tx_hash`` is already bound to a
-    different intent digest.
+    ``legacy_intent_digest`` optionally carries the pre-validation v1 digest so
+    a tx_hash already bound before StrKey/tier normalization keeps its stored
+    binding instead of conflicting. Raises ``IntentConflictError`` if
+    ``tx_hash`` is already bound to an unrelated intent digest.
     """
     normalized_tx = _normalize_hex_32(tx_hash, "tx_hash")
     normalized_digest = normalize_intent_digest(intent_digest)
+    normalized_legacy = (
+        normalize_intent_digest(legacy_intent_digest)
+        if legacy_intent_digest is not None
+        else None
+    )
     if not _db_available():
         return normalized_digest
+
+    def _compatible(existing_digest: str) -> str | None:
+        if hmac.compare_digest(existing_digest, normalized_digest):
+            return normalized_digest
+        if normalized_legacy is not None and hmac.compare_digest(
+            existing_digest, normalized_legacy
+        ):
+            return existing_digest
+        return None
 
     existing = get_registration_intent(normalized_tx)
     if existing is not None:
         existing_digest = existing.get("intent_digest", "")
-        if not hmac.compare_digest(existing_digest, normalized_digest):
+        matched = _compatible(existing_digest)
+        if matched is None:
             raise IntentConflictError(
                 "transaction hash is already bound to a different registration intent digest"
             )
-        return normalized_digest
+        return matched
 
     record_id, status = create_idempotency_record(
         normalized_tx,
@@ -160,10 +243,12 @@ def persist_registration_intent(
         reread = get_registration_intent(normalized_tx)
         if reread is not None:
             existing_digest = reread.get("intent_digest", "")
-            if not hmac.compare_digest(existing_digest, normalized_digest):
+            matched = _compatible(existing_digest)
+            if matched is None:
                 raise IntentConflictError(
                     "transaction hash is already bound to a different registration intent digest"
                 )
+            return matched
         return normalized_digest
 
     store_response(
@@ -174,6 +259,10 @@ def persist_registration_intent(
         },
     )
     return normalized_digest
+
+
+class RetryableOperationalError(RuntimeError):
+    """Operational outage (e.g. chain RPC unavailable): never cached as a result (#1541)."""
 
 
 # Table: idempotency_records
@@ -237,10 +326,11 @@ def create_idempotency_record(
 ) -> Tuple[int, str]:
     """Insert a new idempotency record with status PENDING.
 
-    Returns (record_id, status). If a record already exists, returns its id and current status.
-    A stale PENDING record whose lock has expired is reclaimed for this caller
-    (status returned as PENDING with the reclaimed id), so a replacement worker
-    can retry after the original worker vanished.
+    Returns (record_id, status). "PENDING" means this caller owns the lock: the
+    row was just inserted, or a stale PENDING lock was reclaimed for it so a
+    replacement worker can retry after the original worker vanished. A live
+    PENDING lock held by another caller is reported as "IN_PROGRESS". Otherwise
+    the existing record's status is returned.
     """
     if expires_at is None:
         expires_at = _default_expiry()
@@ -252,12 +342,15 @@ def create_idempotency_record(
                 INSERT INTO idempotency_records (request_digest, request_type, expires_at, status)
                 VALUES (%s, %s, %s, 'PENDING')
                 ON CONFLICT (request_digest, request_type) DO UPDATE SET status = idempotency_records.status
-                RETURNING id, status;
+                RETURNING id, status, (xmax = 0) AS inserted;
                 """,
                 (request_digest, request_type, expires_at),
             )
             row = cur.fetchone()
             record_id, status = int(row["id"]), row["status"]
+            if row.get("inserted"):
+                conn.commit()
+                return record_id, "PENDING"
 
             if status == "PENDING":
                 # Reclaim only if the existing lock is stale. Conditional UPDATE
@@ -275,9 +368,17 @@ def create_idempotency_record(
                 if reclaimed is not None:
                     conn.commit()
                     return record_id, "PENDING"
+                conn.commit()
+                return record_id, "IN_PROGRESS"
 
             conn.commit()
             return record_id, status
+
+
+def _lock_expired(record: dict) -> bool:
+    """True when a PENDING record's lock has passed expires_at (eligible for reclaim)."""
+    expires_at = record.get("expires_at")
+    return isinstance(expires_at, datetime.datetime) and expires_at <= _now()
 
 
 def get_idempotency_record(request_digest: str, request_type: str) -> Optional[dict]:
@@ -383,6 +484,70 @@ def clear_idempotency_record(record_id: int) -> None:
                 (record_id,),
             )
             conn.commit()
+
+
+EXPIRED_IDEMPOTENCY_PREDICATE_SQL = "status != 'PENDING' AND expires_at <= now()"
+IDEMPOTENCY_PURGE_BATCH_DEFAULT_SIZE = 100
+IDEMPOTENCY_PURGE_BATCH_MAX_SIZE = 5000
+
+
+def count_expired_idempotency_records() -> int:
+    """Return how many non-pending idempotency records are eligible for purge.
+
+    Read-only; shares ``EXPIRED_IDEMPOTENCY_PREDICATE_SQL`` with
+    ``purge_expired_idempotency_records`` so dry-run counts match real purges.
+    """
+    if not _db_available():
+        return 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT count(*) AS expired
+                FROM idempotency_records
+                WHERE {EXPIRED_IDEMPOTENCY_PREDICATE_SQL};
+                """
+            )
+            row = cur.fetchone()
+    return int(row["expired"]) if row else 0
+
+
+def purge_expired_idempotency_records(
+    batch_size: int = IDEMPOTENCY_PURGE_BATCH_DEFAULT_SIZE,
+) -> int:
+    """Delete expired non-pending idempotency records in a bounded batch.
+
+    PENDING records are never deleted here so active or reclaimable locks
+    remain governed by the lock-reclaim path. Returns the number of rows
+    deleted in this batch.
+    """
+    if not _db_available():
+        return 0
+    bounded_batch = max(1, min(int(batch_size), IDEMPOTENCY_PURGE_BATCH_MAX_SIZE))
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                WITH expired AS (
+                    SELECT id
+                    FROM idempotency_records
+                    WHERE {EXPIRED_IDEMPOTENCY_PREDICATE_SQL}
+                    ORDER BY id
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                ), deleted AS (
+                    DELETE FROM idempotency_records
+                    USING expired
+                    WHERE idempotency_records.id = expired.id
+                    RETURNING idempotency_records.id
+                )
+                SELECT count(*) AS deleted FROM deleted;
+                """,
+                (bounded_batch,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return int(row["deleted"]) if row else 0
 
 
 def _extract_identity_tier() -> Optional[str]:
@@ -499,9 +664,11 @@ def idempotent(request_type: str):
     ``Idempotency-Key`` header is supplied, the key is bound to the canonical
     digest and identity tier; reusing the key with a changed tier or payload
     returns 409 Conflict without invoking the handler. Completed records replay
-    the stored JSON body and HTTP status. Pending records return 409. When
-    DATABASE_URL is unset (local/unit tests), the decorator is a no-op so
-    callers still rely on semantic upsert idempotency in the register path.
+    the stored JSON body and HTTP status. Pending records return 409 unless
+    their lock has expired, in which case a replacement worker reclaims and
+    processes the request. When DATABASE_URL is unset (local/unit tests), the
+    decorator is a no-op so callers still rely on semantic upsert idempotency
+    in the register path.
     """
 
     def decorator(func):
@@ -520,7 +687,7 @@ def idempotent(request_type: str):
             )
 
             record = get_idempotency_record(lookup_digest, request_type)
-            if record:
+            if record and not (record.get("status") == "PENDING" and _lock_expired(record)):
                 return _replay_stored(
                     record,
                     binding_digest=binding_digest if idem_key is not None else None,

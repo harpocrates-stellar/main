@@ -453,6 +453,13 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(
         id=13,
+        name="add envelope_version to blobs",
+        sql="""
+        ALTER TABLE blobs ADD COLUMN IF NOT EXISTS envelope_version TEXT;
+        """,
+    ),
+    Migration(
+        id=14,
         name="add ledger to proof_events for canonical chain ordering",
         sql="""
         ALTER TABLE proof_events ADD COLUMN IF NOT EXISTS ledger BIGINT;
@@ -462,7 +469,7 @@ MIGRATIONS: list[Migration] = [
         """,
     ),
     Migration(
-        id=14,
+        id=15,
         name="create registration_conflicts quarantine table",
         sql="""
         CREATE TABLE IF NOT EXISTS registration_conflicts (
@@ -481,6 +488,14 @@ MIGRATIONS: list[Migration] = [
             ON registration_conflicts (idempotency_key);
         CREATE INDEX IF NOT EXISTS registration_conflicts_expires_at_idx
             ON registration_conflicts (expires_at);
+        """,
+    ),
+    Migration(
+        id=16,
+        name="add lease_token to webhook_deliveries",
+        sql="""
+        ALTER TABLE webhook_deliveries
+            ADD COLUMN IF NOT EXISTS lease_token TEXT;
         """,
     ),
 ]
@@ -574,6 +589,7 @@ EXPECTED_TABLES: dict[str, list[dict[str, str]]] = {
         {"column": "expires_at", "type": "timestamp with time zone"},
         {"column": "legal_hold", "type": "boolean"},
         {"column": "event_index", "type": "integer"},
+        {"column": "ledger", "type": "bigint"},
     ],
     "lineage_events": [
         {"column": "id", "type": "bigint"},
@@ -613,6 +629,7 @@ EXPECTED_TABLES: dict[str, list[dict[str, str]]] = {
         {"column": "retry_count", "type": "integer"},
         {"column": "next_retry_at", "type": "timestamp with time zone"},
         {"column": "lease_expires_at", "type": "timestamp with time zone"},
+        {"column": "lease_token", "type": "text"},
         {"column": "last_response_code", "type": "integer"},
         {"column": "created_at", "type": "timestamp with time zone"},
         {"column": "updated_at", "type": "timestamp with time zone"},
@@ -658,6 +675,18 @@ EXPECTED_TABLES: dict[str, list[dict[str, str]]] = {
         {"column": "cursor", "type": "text"},
         {"column": "ledger", "type": "bigint"},
         {"column": "updated_at", "type": "timestamp with time zone"},
+    ],
+    "registration_conflicts": [
+        {"column": "id", "type": "bigint"},
+        {"column": "idempotency_key", "type": "text"},
+        {"column": "conflict_field", "type": "text"},
+        {"column": "proof_id", "type": "text"},
+        {"column": "video_hash", "type": "text"},
+        {"column": "source_address", "type": "text"},
+        {"column": "tx_hash", "type": "text"},
+        {"column": "conflict_tier_incoming", "type": "text"},
+        {"column": "created_at", "type": "timestamp with time zone"},
+        {"column": "expires_at", "type": "timestamp with time zone"},
     ],
 }
 

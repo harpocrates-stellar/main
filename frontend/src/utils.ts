@@ -1,4 +1,5 @@
 import { sha256 as incrementalSha256 } from '@noble/hashes/sha2.js'
+import { estimatePassphraseStrength } from './lib/passphraseStrength'
 
 /** Convert an ArrayBuffer to a lowercase hex string. */
 export function hex(buffer: ArrayBuffer): string {
@@ -70,11 +71,22 @@ export async function sha256Blob(
 const BN254_FIELD_MODULUS =
   21888242871839275222246405745257275088548364400416034343698204186575808495617n
 
+export class WeakSeedError extends Error {
+  constructor() {
+    super('Seed does not meet the minimum passphrase strength.')
+    this.name = 'WeakSeedError'
+  }
+}
+
 /**
  * Derive a BN254 field element from a human-readable seed string.
  * Used to turn user-supplied credential/nullifier seeds into circuit secrets.
  */
 export async function fieldSecret(label: string, seed: string): Promise<string> {
+  if (!estimatePassphraseStrength(seed).isAcceptable) {
+    throw new WeakSeedError()
+  }
+
   const digest = await sha256(`harpocrates:${label}:${seed}`)
   const value = BigInt(`0x${digest}`) % BN254_FIELD_MODULUS
   return value === 0n ? '1' : value.toString(10)
@@ -100,14 +112,14 @@ export class FlowCancelledError extends Error {
 
 /**
  * True when `error` represents an aborted/cancelled in-flight operation.
- * Accepts both the fetch AbortError and the stable FlowCancelledError.
+ * Accepts only `FlowCancelledError` and `AbortError` instances — never
+ * arbitrary errors whose message happens to contain "aborted" or "cancelled".
  */
 export function isCancellationError(error: unknown): boolean {
   if (error instanceof FlowCancelledError) return true
   return (
-    error instanceof DOMException && error.name === 'AbortError' ||
-    (error instanceof Error &&
-      (error.name === 'AbortError' || error.name === 'FlowCancelledError' || /aborted|cancelled/i.test(error.message)))
+    (error instanceof DOMException || error instanceof Error) &&
+    error.name === 'AbortError'
   )
 }
 

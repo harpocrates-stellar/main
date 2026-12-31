@@ -37,6 +37,7 @@ export function classifyVerification(
   nowSeconds = Math.floor(Date.now() / 1000),
 ): VerificationResult {
   if (transaction.contractMatch === false) return 'contract_mismatch'
+  if (transaction.contractMatch === 'no_invocation') return 'no_contract_invocation'
   const result = computeResult(chainRecord, transaction.status)
   if (!chainRecord) return result
   if (chainRecord.videoHash.toLowerCase() !== manifest.videoHash.toLowerCase() ||

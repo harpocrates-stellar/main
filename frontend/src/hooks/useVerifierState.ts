@@ -9,10 +9,12 @@ export function useVerifierState() {
   const [verifierState, setVerifierState] = useState<ChainVerifierState | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<Error | null>(null)
+  const [restoreRequired, setRestoreRequired] = useState(false)
   const { wallet } = useWallet()
 
   useEffect(() => {
     if (!CONTRACT_ID) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- no contract is configured, so loading is done immediately
       setLoading(false)
       return
     }
@@ -20,11 +22,13 @@ export function useVerifierState() {
     let mounted = true
     setLoading(true)
     setError(null)
+    setRestoreRequired(false)
 
     getVerifierState(CONTRACT_ID, wallet || undefined)
       .then((state) => {
         if (mounted) {
           setVerifierState(state)
+          setRestoreRequired(Boolean(state?.restoreRequired))
         }
       })
       .catch((err) => {
@@ -43,5 +47,5 @@ export function useVerifierState() {
     }
   }, [wallet])
 
-  return { verifierState, loading, error }
+  return { verifierState, loading, error, restoreRequired }
 }

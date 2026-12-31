@@ -30,7 +30,7 @@ class _JobsIsolation(unittest.TestCase):
 
 class ClaimGenerationStoreTests(_JobsIsolation):
     def test_each_lease_returns_a_new_generation(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         first = db.lease_job("worker-a", ["embed"])
         self.assertEqual(first["_claim_generation"], 1)
         db.fail_job(job_id, "transient", is_fatal=False, generation=1)
@@ -38,14 +38,14 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertGreater(second["_claim_generation"], first["_claim_generation"])
 
     def test_current_claim_commits_its_result(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         claim = db.lease_job("worker-a", ["embed"])
         self.assertTrue(db.complete_job(job_id, {"ok": 1}, generation=claim["_claim_generation"]))
         self.assertEqual(db.get_job(job_id)["status"], "completed")
         self.assertEqual(db.get_job(job_id)["result"], {"ok": 1})
 
     def test_replaced_worker_cannot_overwrite_newer_result(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         old = db.lease_job("worker-a", ["embed"])["_claim_generation"]
         # grace period expired: the old claim is released...
         self.assertTrue(db.fail_job(job_id, "grace exceeded", is_fatal=False, generation=old))
@@ -64,7 +64,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertTrue(any("job_claim_stale" in line for line in logs.output))
 
     def test_release_alone_fences_the_old_claim(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         old = db.lease_job("worker-a", ["embed"])["_claim_generation"]
         db.fail_job(job_id, "grace exceeded", is_fatal=False, generation=old)
         # Not re-leased yet: a late completion must not mark the pending job done.
@@ -73,7 +73,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertIsNone(db.get_job(job_id)["result"])
 
     def test_stale_progress_and_heartbeat_are_ignored(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         old = db.lease_job("worker-a", ["embed"])["_claim_generation"]
         db.fail_job(job_id, "grace exceeded", is_fatal=False, generation=old)
         new = db.lease_job("worker-b", ["embed"])["_claim_generation"]
@@ -88,7 +88,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["heartbeat_at"], later.isoformat())
 
     def test_stale_heartbeat_reclaim_fences_the_old_claim(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         start = datetime(2030, 1, 1, tzinfo=UTC)
         old = db.lease_job("worker-a", ["embed"], now=start)["_claim_generation"]
         # worker A stops heartbeating; the main loop reclaims the job...
@@ -104,7 +104,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertEqual(db.get_job(job_id)["result"], {"from": "b"})
 
     def test_late_result_cannot_overwrite_a_deadline_failure(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         gen = db.lease_job("worker-a", ["embed"])["_claim_generation"]
         # The processing deadline expires while the work thread is still running.
         self.assertTrue(db.fail_job(job_id, "Processing deadline exceeded", is_fatal=True, generation=gen))
@@ -116,7 +116,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
         self.assertTrue(any("job_claim_settled" in line for line in logs.output))
 
     def test_calls_without_generation_keep_previous_behaviour(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker-a", ["embed"])
         db.fail_job(job_id, "transient", is_fatal=False)
         self.assertEqual(db.get_job(job_id)["status"], "pending")
@@ -127,7 +127,7 @@ class ClaimGenerationStoreTests(_JobsIsolation):
 
 class ClaimConcurrencyTests(_JobsIsolation):
     def test_release_waits_for_an_inflight_completion_and_does_not_revert_it(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         gen = db.lease_job("worker-a", ["embed"])["_claim_generation"]
         inside_check = threading.Event()
         real_check = db._claim_is_current
@@ -172,7 +172,7 @@ class WorkerFencingTests(_JobsIsolation):
     def test_late_result_after_grace_release_does_not_complete_job(self) -> None:
         worker = self.worker
         stop_event = threading.Event()
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         finished = threading.Event()
 
         def slow_embed(job):

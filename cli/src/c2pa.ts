@@ -28,7 +28,7 @@ export const MAX_C2PA_OUTPUT_BYTES = 256 * 1024
 
 const VERIFICATION_RESULTS: ReadonlySet<string> = new Set([
   'valid', 'expired', 'revoked', 'not_found', 'network_mismatch',
-  'contract_mismatch', 'pending', 'failed', 'error',
+  'contract_mismatch', 'no_contract_invocation', 'pending', 'failed', 'error',
 ])
 const TRANSACTION_STATUSES: ReadonlySet<string> = new Set([
   'confirmed', 'pending', 'failed', 'missing',

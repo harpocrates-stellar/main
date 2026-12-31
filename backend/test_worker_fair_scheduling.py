@@ -51,8 +51,8 @@ def _reset_job_queue():
 
 def test_per_tenant_queue_bound_enforced_for_video_jobs_only():
     # Tenant A can enqueue up to the per-tenant queued limit across embed/extract
-    j1 = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a", max_queued_per_tenant=2)
-    j2 = db.enqueue_job("extract", {"filename": "a2.mp4"}, tenant_id="tenant-a", max_queued_per_tenant=2)
+    j1, _ = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a", max_queued_per_tenant=2)
+    j2, _ = db.enqueue_job("extract", {"filename": "a2.mp4"}, tenant_id="tenant-a", max_queued_per_tenant=2)
     assert j1 != j2
 
     with pytest.raises(db.TenantQueueLimitExceededError) as exc_info:
@@ -64,11 +64,11 @@ def test_per_tenant_queue_bound_enforced_for_video_jobs_only():
     assert exc_info.value.job_type == "embed"
 
     # Another tenant is completely unaffected by tenant-a's queue saturation
-    b1 = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b", max_queued_per_tenant=2)
+    b1, _ = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b", max_queued_per_tenant=2)
     assert db.get_job(b1)["tenant_id"] == "tenant-b"
 
     # Non-video jobs for tenant-a are not blocked by the video queue bound
-    tx_id = db.enqueue_job("verify_tx", {"tx_hash": "tx-1"}, tenant_id="tenant-a", max_queued_per_tenant=2)
+    tx_id, _ = db.enqueue_job("verify_tx", {"tx_hash": "tx-1"}, tenant_id="tenant-a", max_queued_per_tenant=2)
     assert db.get_job(tx_id)["status"] == "pending"
 
     counts = db.get_tenant_video_job_counts()
@@ -78,9 +78,9 @@ def test_per_tenant_queue_bound_enforced_for_video_jobs_only():
 
 def test_per_tenant_concurrent_bound_and_slot_release():
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-    a1 = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a")
-    a2 = db.enqueue_job("extract", {"filename": "a2.mp4"}, tenant_id="tenant-a")
-    b1 = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b")
+    a1, _ = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a")
+    a2, _ = db.enqueue_job("extract", {"filename": "a2.mp4"}, tenant_id="tenant-a")
+    b1, _ = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b")
 
     # Concurrency bound = 1 per tenant
     leased_1 = db.lease_job("w1", ["embed", "extract"], now=t0, max_concurrent_per_tenant=1)
@@ -106,11 +106,11 @@ def test_per_tenant_concurrent_bound_and_slot_release():
 def test_fair_round_robin_prevents_tenant_starvation_sequential_and_concurrent():
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     # Tenant A floods the queue first with 3 jobs, then Tenant B enqueues 2 jobs
-    a1 = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a")
-    a2 = db.enqueue_job("embed", {"filename": "a2.mp4"}, tenant_id="tenant-a")
-    a3 = db.enqueue_job("embed", {"filename": "a3.mp4"}, tenant_id="tenant-a")
-    b1 = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b")
-    b2 = db.enqueue_job("embed", {"filename": "b2.mp4"}, tenant_id="tenant-b")
+    a1, _ = db.enqueue_job("embed", {"filename": "a1.mp4"}, tenant_id="tenant-a")
+    a2, _ = db.enqueue_job("embed", {"filename": "a2.mp4"}, tenant_id="tenant-a")
+    a3, _ = db.enqueue_job("embed", {"filename": "a3.mp4"}, tenant_id="tenant-a")
+    b1, _ = db.enqueue_job("embed", {"filename": "b1.mp4"}, tenant_id="tenant-b")
+    b2, _ = db.enqueue_job("embed", {"filename": "b2.mp4"}, tenant_id="tenant-b")
 
     # Even on a single worker (completing each job before leasing the next),
     # fair scheduling alternates between tenants instead of draining all of tenant-a first.
@@ -132,14 +132,14 @@ def test_fair_round_robin_prevents_tenant_starvation_sequential_and_concurrent()
 
 def test_independent_pending_deadline_expires_without_blocking_other_tenants():
     t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
-    expired_id = db.enqueue_job(
+    expired_id, _ = db.enqueue_job(
         "embed",
         {"filename": "expired.mp4"},
         tenant_id="tenant-a",
         deadline_seconds=10,
         now=t0,
     )
-    valid_id = db.enqueue_job(
+    valid_id, _ = db.enqueue_job(
         "embed",
         {"filename": "valid.mp4"},
         tenant_id="tenant-b",
@@ -168,7 +168,7 @@ def test_independent_pending_deadline_expires_without_blocking_other_tenants():
 def test_worker_respects_independent_running_job_deadline():
     stop_event = threading.Event()
     now = datetime.now(timezone.utc)
-    slow_id = db.enqueue_job(
+    slow_id, _ = db.enqueue_job(
         "embed",
         {"filename": "slow.mp4"},
         tenant_id="tenant-a",
@@ -206,7 +206,7 @@ def test_worker_respects_independent_running_job_deadline():
 
 def test_existing_admission_controls_and_default_tenant_compatibility():
     # Omitting tenant_id defaults cleanly to "default"
-    job_id = db.enqueue_job("embed", {"filename": "legacy.mp4"})
+    job_id, _ = db.enqueue_job("embed", {"filename": "legacy.mp4"})
     assert db.get_job(job_id)["tenant_id"] == db.DEFAULT_TENANT_ID
 
     # Existing AdmissionController remains independent and functional

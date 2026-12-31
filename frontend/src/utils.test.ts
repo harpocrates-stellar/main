@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto'
 import { describe, it, expect, vi } from 'vitest'
-import { hex, sha256, sha256Blob, shortHash, fieldSecret } from './utils'
+import {
+  hex,
+  sha256,
+  sha256Blob,
+  shortHash,
+  fieldSecret,
+  FlowCancelledError,
+  isCancellationError,
+} from './utils'
 
 // ── hex ───────────────────────────────────────────────────────────────────
 
@@ -193,12 +201,12 @@ describe('shortHash', () => {
 
 describe('fieldSecret', () => {
   it('returns a decimal string', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(result).toMatch(/^\d+$/)
   })
 
   it('returns a non-zero value', async () => {
-    const result = await fieldSecret('credential', 'my-seed')
+    const result = await fieldSecret('credential', 'StrongSeed42!')
     expect(BigInt(result)).toBeGreaterThan(0n)
   })
 
@@ -212,8 +220,8 @@ describe('fieldSecret', () => {
 
   it('produces different values for different seeds', async () => {
     const [a, b] = await Promise.all([
-      fieldSecret('credential', 'seed-a'),
-      fieldSecret('credential', 'seed-b'),
+      fieldSecret('credential', 'StrongSeedA42!'),
+      fieldSecret('credential', 'StrongSeedB42!'),
     ])
     expect(a).not.toBe(b)
   })
@@ -235,15 +243,64 @@ describe('fieldSecret', () => {
       return value === 0n ? '1' : value.toString(10)
     }
     const vectors: Array<[string, string]> = [
-      ['credential', 'my-secret'],
-      ['nullifier', 'my-secret'],
+      // Accepted seeds only: weak seeds are rejected before derivation (#1737).
+      ['credential', 'same-seed'],
+      ['nullifier', 'same-seed'],
       ['credential', 'same-seed'],
       ['nullifier', 'determinism-test'],
-      ['credential', ''],
+      ['credential', 'StrongSeed42!'],
       ['nullifier', 'ünïcödé seed'],
     ]
     for (const [label, seed] of vectors) {
       expect(await fieldSecret(label, seed)).toBe(reference(label, seed))
     }
+  })
+
+  it('rejects a weak seed before hashing and accepts the estimator threshold', async () => {
+    const digest = vi.spyOn(crypto.subtle, 'digest')
+    try {
+      await expect(fieldSecret('credential', 'short')).rejects.toMatchObject({
+        name: 'WeakSeedError',
+      })
+      // Other in-flight hashing may call digest; assert the weak seed itself was never hashed.
+      const hashedWeakSeed = digest.mock.calls.some(([, data]) =>
+        new TextDecoder().decode(data as BufferSource).includes('harpocrates:credential:short'),
+      )
+      expect(hashedWeakSeed).toBe(false)
+
+      await expect(fieldSecret('credential', 'seed-0')).resolves.toMatch(/^\d+$/)
+    } finally {
+      digest.mockRestore()
+    }
+  })
+})
+
+// ── isCancellationError ───────────────────────────────────────────────────
+
+describe('isCancellationError', () => {
+  it('returns true for FlowCancelledError instances', () => {
+    expect(isCancellationError(new FlowCancelledError())).toBe(true)
+    expect(isCancellationError(new FlowCancelledError('Proof generation cancelled.'))).toBe(true)
+  })
+
+  it('returns true for AbortError instances', () => {
+    expect(isCancellationError(new DOMException('Aborted', 'AbortError'))).toBe(true)
+    const err = new Error('Operation aborted')
+    err.name = 'AbortError'
+    expect(isCancellationError(err)).toBe(true)
+  })
+
+  it('returns false for regular Error instances whose message contains "cancelled" or "aborted"', () => {
+    expect(isCancellationError(new Error('job cancelled'))).toBe(false)
+    expect(isCancellationError(new Error('Transaction aborted by contract'))).toBe(false)
+    expect(isCancellationError(new Error('Cancelled upstream'))).toBe(false)
+  })
+
+  it('returns false for non-Error values and other DOMExceptions', () => {
+    expect(isCancellationError(new DOMException('Network failed', 'NetworkError'))).toBe(false)
+    expect(isCancellationError('job cancelled')).toBe(false)
+    expect(isCancellationError({ name: 'AbortError', message: 'cancelled' })).toBe(false)
+    expect(isCancellationError(null)).toBe(false)
+    expect(isCancellationError(undefined)).toBe(false)
   })
 })

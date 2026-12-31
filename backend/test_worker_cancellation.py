@@ -60,7 +60,7 @@ def _clean_jobs():
 
 
 def test_worker_cancellation_skips_failure_retry_and_preserves_stable_result():
-    job_id = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
+    job_id, _ = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
     stop_event = threading.Event()
 
     def _cancel_in_processor(job):
@@ -88,7 +88,7 @@ def test_worker_cancellation_skips_failure_retry_and_preserves_stable_result():
 
 
 def test_running_job_cancelled_externally_is_not_overwritten_by_completion_or_error():
-    job_id = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
+    job_id, _ = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
     stop_event = threading.Event()
 
     def _complete_after_external_cancel(job):
@@ -119,7 +119,7 @@ def test_running_job_cancelled_externally_is_not_overwritten_by_completion_or_er
 
 
 def test_processing_failure_still_increments_retry_count_and_requeues():
-    job_id = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
+    job_id, _ = db.enqueue_job("embed", {"filename": "sample.mp4", "metadata": {}})
     stop_event = threading.Event()
 
     def _transient_failure(job):
@@ -143,17 +143,17 @@ def test_processing_failure_still_increments_retry_count_and_requeues():
 
 
 def test_cancel_boundary_terminal_and_idempotent_states():
-    done_id = db.enqueue_job("extract", {"filename": "done.mp4"})
+    done_id, _ = db.enqueue_job("extract", {"filename": "done.mp4"})
     db.complete_job(done_id, {"video_hash": "h1"})
     assert db.cancel_job(done_id) is False
     assert db.get_job(done_id)["status"] == "completed"
 
-    failed_id = db.enqueue_job("extract", {"filename": "bad.mp4"})
+    failed_id, _ = db.enqueue_job("extract", {"filename": "bad.mp4"})
     db.fail_job(failed_id, "bad input", is_fatal=True)
     assert db.cancel_job(failed_id) is False
     assert db.get_job(failed_id)["status"] == "failed"
 
-    cancelled_id = db.enqueue_job("extract", {"filename": "cancel.mp4"})
+    cancelled_id, _ = db.enqueue_job("extract", {"filename": "cancel.mp4"})
     assert db.cancel_job(cancelled_id, reason="first reason") is True
     first_ts = db.get_job(cancelled_id)["cancelled_at"]
     assert db.mark_job_cancelled(cancelled_id, reason="second reason") is True

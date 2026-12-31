@@ -11,9 +11,9 @@ Proof registration binds each approved registration request to a deterministic *
 - `video_hash`: 32-byte lowercase hex string
 - `metadata_hash`: 32-byte lowercase hex string
 - `proof_id`: 32-byte lowercase hex string
-- `tier`: normalized lowercase tier (`silent`, `source`, or `seal`)
-- `source_address`: Stellar StrKey address or `null`
-- `contract_id`: Stellar contract StrKey or `null`
+- `tier`: normalized lowercase tier, restricted to the supported identity tiers (`silent`, `source`, or `seal`); any other value is rejected with `ValueError`
+- `source_address`: validated Stellar G-address (`validate_source_address`, normalized uppercase) or `null`
+- `contract_id`: validated Stellar C-contract ID (`validate_contract_id`, normalized uppercase) or `null`
 
 The intent digest is computed as:
 
@@ -24,6 +24,10 @@ SHA-256("harpocrates:registration-intent:v1:" || canonical_json(statement))
 where `canonical_json` uses sorted keys, compact separators (`(",", ":")`), and ASCII encoding.
 
 **Privacy:** The canonical statement and persisted intent record contain only hashes, tier, and public Stellar identifiers — never raw media, metadata envelopes, witness values, credentials, or private keys.
+
+### Digest compatibility for stored intents
+
+The statement version remains `harpocrates.registration_intent.v1`. For requests that were already normalized (lowercase canonical tier and uppercase StrKey identifiers), digests are unchanged. For intents previously computed directly from lowercase, mixed-case, or whitespace-padded identifiers, or from unsupported tier strings, the new validation/normalization would produce a different digest. Use `legacy_registration_intent_digest(...)` to recompute the pre-validation digest, and pass it as `legacy_intent_digest` to `persist_registration_intent(...)`: an existing `tx_hash` bound to that legacy digest is accepted as idempotent and keeps its stored binding instead of raising `IntentConflictError`. New registrations always persist the validated, case-normalized digest.
 
 ## Persistence Before Verification
 

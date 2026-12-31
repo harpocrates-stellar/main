@@ -29,7 +29,7 @@ def _isolate_jobs():
 
 def test_fresh_lease_is_not_stale():
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("silent_witness", {"video_hash": "aa" * 32})
+    job_id, _ = db.enqueue_job("silent_witness", {"video_hash": "aa" * 32})
     leased = db.lease_job("worker-1", ["silent_witness"], lease_duration=60, now=t0)
     assert leased is not None
     assert leased["id"] == job_id
@@ -48,7 +48,7 @@ def test_fresh_lease_is_not_stale():
 
 def test_stale_heartbeat_boundary_reports_retryable_processing_state():
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("silent_witness", {"video_hash": "bb" * 32})
+    job_id, _ = db.enqueue_job("silent_witness", {"video_hash": "bb" * 32})
     db.lease_job("worker-1", ["silent_witness"], lease_duration=60, now=t0)
 
     state = db.get_job_heartbeat_state(
@@ -65,7 +65,7 @@ def test_stale_heartbeat_boundary_reports_retryable_processing_state():
 
 def test_heartbeat_refresh_prevents_staleness():
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    job_id = db.enqueue_job("embed", {"filename": "clip.mp4"})
+    job_id, _ = db.enqueue_job("embed", {"filename": "clip.mp4"})
     db.lease_job("worker-1", ["embed"], lease_duration=60, now=t0)
 
     db.heartbeat_job(job_id, lease_duration=60, now=t0 + timedelta(seconds=45))
@@ -80,7 +80,7 @@ def test_heartbeat_refresh_prevents_staleness():
 
 def test_reclaim_stale_jobs_requeues_without_cryptographic_failure_and_redacts_payload():
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    stale_id = db.enqueue_job(
+    stale_id, _ = db.enqueue_job(
         "silent_witness",
         {
             "video_hash": "cc" * 32,
@@ -88,7 +88,7 @@ def test_reclaim_stale_jobs_requeues_without_cryptographic_failure_and_redacts_p
             "nullifier_secret": "TOP-SECRET-NULL",
         },
     )
-    fresh_id = db.enqueue_job("embed", {"filename": "fresh.mp4"})
+    fresh_id, _ = db.enqueue_job("embed", {"filename": "fresh.mp4"})
 
     db.lease_job("worker-dead", ["silent_witness"], lease_duration=30, now=t0)
     db.lease_job("worker-alive", ["embed"], lease_duration=30, now=t0 + timedelta(seconds=20))
@@ -133,8 +133,8 @@ def test_reclaim_stale_jobs_requeues_without_cryptographic_failure_and_redacts_p
 
 def test_non_running_jobs_are_never_marked_stale():
     t0 = datetime(2026, 11, 20, 6, 0, 0, tzinfo=timezone.utc)
-    pending_id = db.enqueue_job("embed", {})
-    completed_id = db.enqueue_job("embed", {})
+    pending_id, _ = db.enqueue_job("embed", {})
+    completed_id, _ = db.enqueue_job("embed", {})
     db.lease_job("worker-1", ["embed"], lease_duration=10, now=t0)
     db.complete_job(pending_id, {"ok": True})
 
@@ -152,7 +152,7 @@ def test_non_running_jobs_are_never_marked_stale():
 
 
 def test_invalid_positive_thresholds_raise_value_error():
-    job_id = db.enqueue_job("embed", {})
+    job_id, _ = db.enqueue_job("embed", {})
     with pytest.raises(ValueError):
         db.lease_job("worker-1", ["embed"], lease_duration=0)
     db.lease_job("worker-1", ["embed"], lease_duration=30)

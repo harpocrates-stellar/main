@@ -25,7 +25,7 @@ class _JobsIsolation(unittest.TestCase):
         db._JOBS.update(self._saved_jobs)
 
     def _running_job(self, job_type: str = "embed", payload: dict | None = None) -> int:
-        job_id = db.enqueue_job(job_type, payload or {})
+        job_id, _ = db.enqueue_job(job_type, payload or {})
         db._JOBS[job_id]["status"] = "running"
         return job_id
 
@@ -80,7 +80,7 @@ class TerminalJobStateTests(_JobsIsolation):
     def test_terminal_jobs_cannot_return_to_running_or_accept_progress(self) -> None:
         for terminal_state in ("completed", "failed", "cancelled"):
             with self.subTest(terminal_state=terminal_state):
-                job_id = db.enqueue_job("embed", {})
+                job_id, _ = db.enqueue_job("embed", {})
                 if terminal_state == "cancelled":
                     self.assertTrue(db.cancel_job(job_id))
                 else:
@@ -106,7 +106,7 @@ class TerminalJobStateTests(_JobsIsolation):
                 self.assertFalse(db.report_job_progress(job_id, "embedding", 50.0, stage_revision=2, now=50.0))
 
     def test_non_fatal_retry_resets_stage_revision_for_next_attempt(self) -> None:
-        job_id = db.enqueue_job("embed", {})
+        job_id, _ = db.enqueue_job("embed", {})
         db.lease_job("worker-1", ["embed"])
         self.assertTrue(db.report_job_progress(job_id, "hashing_output", None, stage_revision=3, now=10.0))
         db.fail_job(job_id, "transient error", is_fatal=False)
