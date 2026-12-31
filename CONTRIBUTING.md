@@ -184,7 +184,10 @@ The configuration includes:
 - Ruff for Python files in `backend/`, `devx/`, and `zk/`
 - ESLint for staged TypeScript/JavaScript files
 - `cargo fmt --check` for Rust contracts
-- The project's `devx/secret_scanner.py`
+- The project's `devx/secret_scanner.py`, which checks populated private fields
+  in `Prover.toml` files and non-empty assignments to known key variables.
+  `*.example` templates are excluded from these checks; documented synthetic
+  inputs are suppressed by hash-only entries in `devx/secret_baseline.json`.
 
 These hooks complement (but do not replace) the existing CI jobs.
 

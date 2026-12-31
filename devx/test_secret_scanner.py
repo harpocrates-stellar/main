@@ -45,6 +45,57 @@ class TestSecretScanner(unittest.TestCase):
         errors = scan_file(path)
         self.assertIn("secrets violation: private key detected", errors)
 
+    def test_key_assignment_detection(self):
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".env") as f:
+            f.write('MASTER_ENCRYPTION_KEY="synthetic-key-value"\n')
+            path = Path(f.name)
+        self.addCleanup(path.unlink)
+
+        errors = scan_file(path)
+        self.assertIn("secrets violation: key assignment detected", errors)
+
+        path.write_text("MASTER_ENCRYPTION_KEY=\n", encoding="utf-8")
+        self.assertEqual(scan_file(path), [])
+        path.write_text(
+            "MASTER_ENCRYPTION_KEY= # documented empty value\n", encoding="utf-8"
+        )
+        self.assertEqual(scan_file(path), [])
+
+    def test_populated_prover_secret_and_baseline(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        path = Path(tmp_dir.name) / "Prover.toml"
+        line = 'credential_secret = "synthetic-witness-value"\n'
+        path.write_text(line, encoding="utf-8")
+
+        errors = scan_file(path, repo_root=Path(tmp_dir.name))
+        self.assertIn("witness violation: populated prover secret detected", errors)
+
+        baseline = [
+            {
+                "path": "Prover.toml",
+                "rule": "prover_witness",
+                "line_hash": compute_line_hash(line),
+            }
+        ]
+        self.assertEqual(
+            scan_file(path, repo_root=Path(tmp_dir.name), baseline=baseline), []
+        )
+
+    def test_prover_placeholders_and_example_template(self):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        root = Path(tmp_dir.name)
+        placeholder = root / "Prover.toml"
+        placeholder.write_text('credential_secret = "0"\n', encoding="utf-8")
+        example = root / "Prover.toml.example"
+        example.write_text(
+            'credential_secret = "synthetic-example-value"\n', encoding="utf-8"
+        )
+
+        self.assertEqual(scan_file(placeholder, repo_root=root), [])
+        self.assertEqual(scan_file(example, repo_root=root), [])
+
     def test_media_file(self):
         with tempfile.NamedTemporaryFile("w", suffix=".mp4", delete=False) as f:
             f.write("fake video content")
